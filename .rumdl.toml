@@ -1,0 +1,7 @@
+# One sentence per line, however long.
+[MD013]
+line-length = 0
+reflow = true
+reflow-mode = "sentence-per-line"
+# Names in lower case start sentences.
+require-sentence-capital = false

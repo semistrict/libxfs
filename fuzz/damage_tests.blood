@@ -1,0 +1,64 @@
+/// Damaged images: whatever is in one, reading it ends, without a trap, in an answer or an error.
+namespace libxfs_fuzz
+
+/// Patches the way damage or malice might leave things: any number, or one near the start where the
+/// headers are, made random, extreme, small or slightly wrong.
+priv fn random_input(mut rng: std.rand.Rng, patches: u64, checksums: Checksums) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..patches {
+        out.push_u16_be(rng.next().to_u16())
+        out.push_u16_be(rng.next().to_u16())
+        let size = rng.below(4).to_u8()
+        let (add, value): (bool, u64) = match rng.below(6) {
+            0 | 1 => (false, rng.next()),
+            2 => (false, std.u64.MAX),
+            3 => (false, 0),
+            4 => (false, rng.below(300)),
+            _ => (true, 1u64 << rng.below(32)),
+        }
+        let reach = if rng.below(4) == 0 { ANYWHERE } else { 0 }
+        out.push_byte(size | reach | (if add { ADD } else { 0 }) | (if checksums == .Stale { STALE } else { 0 }))
+        out.push_u32_be(value.to_u32())
+    }
+    out
+}
+
+/// How the checksums of version 5 are treated after damage.
+@derive(std.Eq, Copy)
+priv enum Checksums { Fixed, Stale }
+
+/// Damages an image `rounds` times over, walking it each time.
+priv fn batter(name: str, seed: u64, rounds: u64, checksums: Checksums) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } fails { std.sys.IoError, std.compress.zstd.Error, libxfs.Error } {
+    let dir = std.r#test.TempDir.with_prefix("libxfs")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("disk")?
+    std.sys.Fs.write(path, std.compress.zstd.decompress(std.sys.Fs.read("fixtures/$name.img.zst")?, 67_108_864)?)?
+    let targets = find_targets(path)?
+    if checksums == .Stale { targets.retain { (t: Target) -> bool => t.crc != 0 } }
+    assert targets.len() > 20
+    let rng = std.rand.seeded(seed)
+    let caught: u64 = 0
+    for _ in 0..rounds {
+        let patches: u64 = if checksums == .Stale { 1 } else { 1 + rng.below(3) }
+        let input = random_input(mut rng, patches, checksums)
+        let walked = walk_damaged(path, targets, input)?
+        if walked.errors > 0 { caught += 1 }
+        // Checksums have to notice every change to something that is in use.
+        if checksums == .Stale && walked.errors == 0 { assert walked == walk_sound(path, targets, input)? }
+    }
+    // Otherwise the damage never reached anything that matters.
+    assert caught > rounds / 10
+}
+
+/// What [[libxfs_fuzz.walk_damaged]] would see if `input` did no damage.
+priv fn walk_sound(path: str, targets: [Target], input: [u8]) -> Walked needs { std.sys.Fs } fails { std.sys.IoError } {
+    walk_device(libxfs.Device.open(path)?, targets, patch(path, targets, input)?.readers)?
+}
+
+test "damage behind a valid checksum never traps the reader" (seed: u64) { provide { std.sys.SystemFs, std.sys.SystemEnv } { batter("v5", seed, 40, .Fixed)? } }
+
+test "damage without checksums never traps the reader" (seed: u64) { provide { std.sys.SystemFs, std.sys.SystemEnv } { batter("v4", seed, 40, .Fixed)? } }
+
+test "damage in small blocks without checksums never traps the reader" (seed: u64) { provide { std.sys.SystemFs, std.sys.SystemEnv } { batter("v4-512", seed, 40, .Fixed)? } }
+
+test "checksums notice all damage to metadata in use" (seed: u64) { provide { std.sys.SystemFs, std.sys.SystemEnv } { batter("v5", seed, 40, .Stale)? } }

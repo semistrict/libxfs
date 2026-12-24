@@ -1,0 +1,132 @@
+/// What there is to damage in a filesystem, and which of its files would notice.
+namespace libxfs_fuzz
+
+/// A piece of metadata in use.
+@repr(C)
+@derive(Copy)
+pub struct Target {
+    at: u64,
+    /// The inode that reads it, or 0 if opening the filesystem does. The reader keeps nothing between
+    /// inodes but the superblock, so damage here changes the answers about no other inode.
+    reader: u64,
+    len: u32,
+    /// Where in it the checksum is, or 0 if it has none.
+    crc: u32,
+    /// Its magic number, and for an inode the type of the file and the format of its data.
+    kind: u32,
+}
+
+priv const SUPERBLOCK_MAGIC: u32 = 0x5846_5342
+priv const LOG_MAGIC: u32 = 0xFEED_BABE
+priv const INODE_MAGIC: u32 = 0x494E
+
+/// Finds all metadata in use in the filesystem in file `path`, which has to be sound. In order of
+/// kind.
+pub fn find_targets(path: str) -> Vec<Target> needs { std.sys.Fs } fails { std.sys.IoError, libxfs.Error } {
+    let found = find_metadata(std.sys.Fs.read(path)?)
+    let reads = std.sync.Shared.new_mutex(Vec.new<Span>())
+    defer std.sync.Shared.release_mutex(move reads)
+    provide { Recorded(reads) } {
+        let fs = libxfs.Filesystem.open(libxfs.Device.open(path)?, libxfs.Options { any_log: true })?
+        defer libxfs.Filesystem.close(move fs)?
+        let left: Vec<u64> = [fs.superblock().root_inode]
+        let seen: Set<u64> = Set.new()
+        let ignored = Walked.new()
+        while !left.is_empty() {
+            let number = left.pop() catch { NotFound => break }
+            if !seen.insert(number) { continue }
+            reads.with_mutex { r => r.clear() }
+            walk_inode(fs, number, mut left, mut ignored)?
+            let spans = reads.with_mutex { r => r.clone() }
+            for span in spans {
+                for i in 0..found.len() {
+                    if found[i].at >= span.at && found[i].at - span.at < span.len { found[i].reader = number }
+                }
+            }
+        }
+    }
+    // Nobody reads the remains of deleted files.
+    found.retain { (t: Target) -> bool => t.reader != 0 || t.kind == SUPERBLOCK_MAGIC || t.kind == LOG_MAGIC }
+    found.sort_by { (a: Target, b: Target) -> Ordering => a.kind.cmp(b.kind) }
+    found
+}
+
+@derive(Copy)
+priv struct Span {
+    at: u64,
+    len: u64,
+}
+
+/// Notes what is read, from any file.
+priv layer Recorded(reads: std.sync.Shared<std.sync.Mutex<Vec<Span>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        reads.with_mutex { r => r.push(Span { at, len: n }) }
+        n
+    }
+    ..
+}
+
+/// Everything in an image that starts like metadata does.
+priv fn find_metadata(image: [u8]) -> Vec<Target> {
+    let block = std.bytes.load_u32_be(image, 4).to_u64()
+    let dir_block = block << image[192].to_u64()
+    let sector = std.bytes.load_u16_be(image, 102).to_u32()
+    let inode = std.bytes.load_u16_be(image, 104).to_u64()
+    let is_v5 = (std.bytes.load_u16_be(image, 100) & 0xF) == 5
+    let log = std.bytes.load_u64_be(image, 48) * block
+    let out: Vec<Target> = [
+        Target { at: 0, reader: 0, len: sector, crc: if is_v5 { 224 } else { 0 }, kind: SUPERBLOCK_MAGIC },
+        Target { at: log, reader: 0, len: 512, crc: 0, kind: LOG_MAGIC },
+    ]
+    // Of the thousands of records a log can have, only the latest tells whether it is clean.
+    let latest = log
+    let latest_lsn: u64 = 0
+    for i in 1..image.len / 256 {
+        let at = i * 256
+        let word = std.bytes.load_u32_be(image, at)
+        if at % inode == 0 && word >> 16 == INODE_MAGIC && word & 0xFFFF != 0 {
+            out.push(Target { at, reader: 0, len: inode.to_u32(), crc: if is_v5 { 100 } else { 0 }, kind: (word & 0xF000) << 4 | image[at + 5].to_u32() })
+        }
+        if at % 512 == 0 && word == LOG_MAGIC && std.bytes.load_u64_be(image, at + 16) >= latest_lsn {
+            latest = at
+            latest_lsn = std.bytes.load_u64_be(image, at + 16)
+        }
+        if at % block == 0 && block_kind(word, std.bytes.load_u16_be(image, at + 8)) is .Some(kind) {
+            let len = if kind.is_directory { dir_block } else { block }
+            if len <= image.len - at { out.push(Target { at, reader: 0, len: len.to_u32(), crc: kind.crc, kind: kind.magic }) }
+        }
+    }
+    out.push(Target { at: latest, reader: 0, len: 1024, crc: 0, kind: LOG_MAGIC })
+    out
+}
+
+/// How to treat a block of metadata: whether it is as large as a directory block, and where its
+/// checksum is.
+@derive(Copy)
+priv struct BlockKind {
+    magic: u32,
+    is_directory: bool,
+    crc: u32,
+}
+
+/// The kind of a block that starts with `word` and has `half` 8 bytes in. `.None` if it is no
+/// metadata.
+priv fn block_kind(word: u32, half: u16) -> Option<BlockKind> {
+    match word {
+        0x424D_4133 => return .Some(BlockKind { magic: word, is_directory: false, crc: 64 }),
+        0x424D_4150 => return .Some(BlockKind { magic: word, is_directory: false, crc: 0 }),
+        0x5844_4233 | 0x5844_4433 => return .Some(BlockKind { magic: word, is_directory: true, crc: 4 }),
+        0x5844_3242 | 0x5844_3244 => return .Some(BlockKind { magic: word, is_directory: true, crc: 0 }),
+        0x5841_524D | 0x5853_4C4D => return .Some(BlockKind { magic: word, is_directory: false, crc: 12 }),
+        _ => {}
+    }
+    let magic = half.to_u32()
+    match half {
+        0x3EBE | 0x3BEE => .Some(BlockKind { magic, is_directory: false, crc: 12 }),
+        0x3DF1 | 0x3DFF => .Some(BlockKind { magic, is_directory: true, crc: 12 }),
+        0xFEBE | 0xFBEE => .Some(BlockKind { magic, is_directory: false, crc: 0 }),
+        0xD2F1 | 0xD2FF => .Some(BlockKind { magic, is_directory: true, crc: 0 }),
+        _ => .None,
+    }
+}

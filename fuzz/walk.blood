@@ -1,0 +1,123 @@
+/// Reading everything a filesystem has.
+namespace libxfs_fuzz
+
+/// What a walk saw.
+@derive(std.Eq, std.Show, Copy)
+pub struct Walked {
+    /// Of all answers and errors.
+    digest: u32,
+    /// How many things could not be read.
+    errors: u64,
+}
+
+/// Nothing yet.
+pub fn Walked.new() -> Walked { Walked { digest: 0, errors: 0 } }
+
+priv fn Walked.add(mut w: Walked, d: [u8]) { w.digest = std.hash.crc32c_from(w.digest, d) }
+
+priv fn Walked.miss(mut w: Walked, e: libxfs.Error) {
+    w.add("$e")
+    w.errors += 1
+}
+
+/// Reads what is changed in the filesystem in file `path` by the damage in `input`. Traps if an
+/// answer breaks a promise of the library.
+pub fn walk_damaged(path: str, targets: [Target], input: [u8]) -> Walked needs { std.sys.Fs } fails { std.sys.IoError } {
+    let damage = patch(path, targets, input)?
+    provide { Damaged(damage.pieces) } { walk_device(libxfs.Device.open(path)?, targets, damage.readers)? }
+}
+
+/// Reads the inodes `from` and what is new below them, or everything.
+priv fn walk_device(move device: libxfs.Device, targets: [Target], from: Option<Vec<u64>>) -> Walked needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Walked.new()
+    try {
+        let fs = libxfs.Filesystem.open(move device, libxfs.Options { any_log: true })?
+        defer libxfs.Filesystem.close(move fs)?
+        out.add("${fs.log_state()}")
+        let seen: Set<u64> = Set.new()
+        let left: Vec<u64> = [fs.superblock().root_inode]
+        if from is .Some(some) {
+            for t in targets { let _ = seen.insert(t.reader) }
+            for number in some { let _ = seen.remove(number) }
+            left = some.clone()
+        }
+        walk(fs, mut left, mut seen, mut out)?
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        e => out.miss(e),
+    }
+    out
+}
+
+/// Reads the inodes in `left` and below, but none in `seen`, and none twice: a damaged directory can
+/// contain itself. Errors end the part they are in.
+priv fn walk(fs: libxfs.Filesystem, mut left: Vec<u64>, mut seen: Set<u64>, mut out: Walked) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while !left.is_empty() {
+        let number = left.pop() catch { NotFound => break }
+        if !seen.insert(number) { continue }
+        try { walk_inode(fs, number, mut left, mut out)? } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            e => out.miss(e),
+        }
+    }
+}
+
+priv fn walk_inode(fs: libxfs.Filesystem, number: u64, mut left: Vec<u64>, mut out: Walked) needs { std.sys.Fs } fails { libxfs.Error, std.sys.IoError } {
+    let inode = fs.inode(number)?
+    out.add("$number ${inode.kind} ${inode.mode} ${inode.uid} ${inode.size} ${inode.modified} ${inode.links}")
+    try { walk_attributes(fs, inode, mut out)? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        e => out.miss(e),
+    }
+    match inode.kind {
+        .Directory => walk_directory(fs, inode, mut left, mut out)?,
+        .Symlink => out.add(fs.read_link(inode)?),
+        .Regular => walk_file(fs, inode, mut out)?,
+        .CharDevice | .BlockDevice | .Fifo | .Socket => {}
+    }
+}
+
+priv fn walk_attributes(fs: libxfs.Filesystem, inode: libxfs.Inode, mut out: Walked) needs { std.sys.Fs } fails { libxfs.Error, std.sys.IoError } {
+    for a in fs.attributes(inode)? {
+        out.add(a.name)
+        if a.len < 100 || a.len == 10_000 {
+            let value = fs.value(inode, a)?
+            assert value.len() == a.len
+            out.add(value)
+        }
+    }
+}
+
+priv fn walk_directory(fs: libxfs.Filesystem, inode: libxfs.Inode, mut left: Vec<u64>, mut out: Walked) needs { std.sys.Fs } fails { libxfs.Error, std.sys.IoError } {
+    let directory = fs.open_directory(inode)?
+    let count: u64 = 0
+    while fs.next_entry(mut directory)? is .Some(e) {
+        out.add(e.name)
+        left.push(e.inode)
+        // Finding by hash takes another way than listing. Try it for a few.
+        count += 1
+        if count % 97 == 1 && fs.find(mut directory, e.name)? != e.inode { out.errors += 1 }
+    }
+}
+
+priv fn walk_file(fs: libxfs.Filesystem, inode: libxfs.Inode, mut out: Walked) needs { std.sys.Fs } fails { libxfs.Error, std.sys.IoError } {
+    let file = fs.open_file(inode)?
+    let device = fs.superblock().blocks * fs.superblock().block_size
+    let at: u64 = 0
+    for _ in 0..40 {
+        let .Some(s) = fs.segment(mut file, at)? else { break }
+        assert s.at == at && s.len > 0 && s.len <= file.size - at
+        match s.source {
+            .Device { at: from } | .Unwritten { at: from } => assert from < device && s.len <= device - from,
+            .Hole => {}
+        }
+        out.add("$s")
+        at += s.len
+    }
+    for from in [0u64, file.size / 2] {
+        let data = std.bytes.Bytes.new()
+        let len = fs.read_at(mut file, from, 10_000, mut data)?
+        assert len == data.len() && len == std.num.min(file.size - from, 10_000)
+        out.add(data)
+    }
+}

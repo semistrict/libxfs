@@ -1,0 +1,40 @@
+/// What `harness.c` calls. 0 always means a trap.
+namespace libxfs_fuzz
+
+priv const DONE: i64 = 1
+priv const FAILED: i64 = -1
+
+/// Finds what there is to damage in the filesystem in file `path`. Fills `targets` as far as they fit
+/// and returns how many it filled.
+@export("libxfs_fuzz_targets")
+pub fn export_targets(path: [u8], mut targets: [Target]) -> i64 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        try {
+            let found = find_targets(std.text.from_utf8_slice(path)?)?
+            let len = std.num.min(found.len(), targets.len)
+            for i in 0..len { targets[i] = found[i] }
+            len.to_i64()
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => FAILED,
+            e => {
+                std.sys.Stdio.eprintln("the image is damaged already: $e")
+                FAILED
+            }
+        }
+    }
+}
+
+/// Reads the filesystem in file `path` with the damage `input` describes.
+@export("libxfs_fuzz_walk")
+pub fn export_walk(path: [u8], targets: [Target], input: [u8]) -> i64 {
+    provide { std.sys.SystemFs } {
+        try {
+            let _ = walk_damaged(std.text.from_utf8_slice(path)?, targets, input)?
+            DONE
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } => FAILED }
+    }
+}
+
+/// Traps, to see that it is noticed.
+@export("libxfs_fuzz_trap")
+pub fn export_trap(bytes: [u8]) -> i64 { bytes[bytes.len].to_i64() }
