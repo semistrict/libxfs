@@ -1,0 +1,221 @@
+/// Inodes: what a file is, and where its contents and extended attributes begin.
+namespace libxfs
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FileKind { Regular, Directory, Symlink, CharDevice, BlockDevice, Fifo, Socket }
+
+/// A point in time since the Unix epoch; `nanos` counts up from `seconds`, also before 1970.
+@derive(std.Eq, std.Show, Copy)
+pub struct Timestamp {
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
+/// Which device a [[libxfs.FileKind.CharDevice]] or [[libxfs.FileKind.BlockDevice]] stands for.
+@derive(std.Eq, std.Show, Copy)
+pub struct DeviceNumber {
+    pub major: u32,
+    pub minor: u32,
+}
+
+/// One file as of the moment it was read. Later changes on the device do not show up in it.
+pub struct Inode {
+    pub number: u64,
+    pub kind: FileKind,
+    /// The permission, set-ID and sticky bits.
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    /// The project whose quota the file counts against.
+    pub project: u32,
+    pub links: u32,
+    /// Length in bytes.
+    pub size: u64,
+    /// Filesystem blocks in use, for contents, attributes and the maps that find them.
+    pub blocks: u64,
+    pub accessed: Timestamp,
+    pub modified: Timestamp,
+    pub changed: Timestamp,
+    /// Only version 5 filesystems record when a file was created.
+    pub created: Option<Timestamp>,
+    /// Tells apart files that had the same number one after the other.
+    pub generation: u32,
+    pub device: Option<DeviceNumber>,
+    /// Whether the contents are in the realtime section, which this package cannot read.
+    pub is_realtime: bool,
+    priv data: StoredFork,
+    priv attributes: Option<StoredFork>,
+}
+
+/// One of an inode's two forks, contents or attributes, as it lies in the inode.
+priv struct StoredFork {
+    format: ForkFormat,
+    bytes: Vec<u8>,
+    /// How many extent records `bytes` holds, for that format.
+    extents: u64,
+    /// The inode's position, for errors.
+    at: u64,
+}
+
+@derive(std.Eq, Copy)
+priv enum ForkFormat {
+    /// A device number and nothing else.
+    Device,
+    /// The contents themselves.
+    Local,
+    /// Extent records.
+    Extents,
+    /// The root of a B+tree of extent records.
+    Tree,
+}
+
+priv const INODE_MAGIC: u16 = 0x494E // "IN"
+priv const INODE_CRC: u64 = 100
+priv const REALTIME_FLAG: u16 = 0x0001
+priv const BIG_TIME_FLAG: u64 = 0x0008
+priv const BIG_COUNTS_FLAG: u64 = 0x0010
+/// Longest symbolic link target, NUL excluded.
+priv const MAX_TARGET: u64 = 1024
+/// Directory contents end where their hash index starts.
+priv const MAX_DIR_BYTES: u64 = 0x8_0000_0000
+
+/// Reads inode `number`.
+pub fn Filesystem.inode(fs: Filesystem, number: u64) -> Inode needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(at) = inode_position(fs.sb, number) else { fail .NoSuchInode { number } }
+    let crc_at: Option<u64> = if is_v5(fs.sb) { .Some(INODE_CRC) } else { .None }
+    let d = read_sealed(fs.device, [Piece { at, len: fs.sb.inode_size }], crc_at)?
+    parse_inode(fs.sb, d, number, at)?
+}
+
+/// The directory every path starts from.
+pub fn Filesystem.root(fs: Filesystem) -> Inode needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let root = fs.inode(fs.sb.root_inode)?
+    if root.kind != .Directory { fail .Corrupt { what: "root is no directory", at: root.data.at } }
+    root
+}
+
+priv fn parse_inode(sb: Superblock, d: [u8], number: u64, at: u64) -> Inode fails { Error } {
+    if std.bytes.load_u16_be(d, 0) != INODE_MAGIC { fail .Corrupt { what: "not an inode", at } }
+    let version = d[4]
+    let core: u64 = if is_v5(sb) {
+        if version != 3 { fail .Corrupt { what: "inode version", at } }
+        if std.bytes.load_u64_be(d, 152) != number { fail .Corrupt { what: "misplaced inode", at } }
+        if load_uuid(d, 160) != sb.meta_uuid { fail .Corrupt { what: "inode of another filesystem", at } }
+        176
+    } else {
+        if version != 1 && version != 2 { fail .Corrupt { what: "inode version", at } }
+        100
+    }
+    let mode = std.bytes.load_u16_be(d, 2)
+    if mode == 0 { fail .NoSuchInode { number } }
+    let .Some(kind) = kind_of_mode(mode) else { fail .Corrupt { what: "file type", at } }
+    let size = std.bytes.load_u64_be(d, 56)
+    let most = match kind {
+        .Directory => MAX_DIR_BYTES,
+        .Symlink => MAX_TARGET,
+        .Regular | .CharDevice | .BlockDevice | .Fifo | .Socket => std.i64.MAX.to_u64(),
+    }
+    if size > most { fail .Corrupt { what: "file size", at } }
+
+    let flags2: u64 = if version == 3 { std.bytes.load_u64_be(d, 120) } else { 0 }
+    let has_big_time = (flags2 & BIG_TIME_FLAG) != 0
+    let has_big_counts = (flags2 & BIG_COUNTS_FLAG) != 0
+    let room = d.len - core
+    let split = d[82].to_u64() * 8
+    if split >= room { fail .Corrupt { what: "fork offset", at } }
+    let data = StoredFork {
+        format: data_format(kind, d[5], at)?,
+        bytes: d[core..core + (if split == 0 { room } else { split })].to_vec(),
+        extents: if has_big_counts { std.bytes.load_u64_be(d, 24) } else { std.bytes.load_u32_be(d, 76).to_u64() },
+        at,
+    }
+    let attributes: Option<StoredFork> = if split == 0 { .None } else {
+        .Some(StoredFork {
+            format: attribute_format(d[83], at)?,
+            bytes: d[core + split..d.len].to_vec(),
+            extents: if has_big_counts { std.bytes.load_u32_be(d, 76).to_u64() } else { std.bytes.load_u16_be(d, 80).to_u64() },
+            at,
+        })
+    }
+    let project_high = if sb.has_wide_projects { std.bytes.load_u16_be(d, 22).to_u32() } else { 0 }
+    let created: Option<Timestamp> = if version == 3 { .Some(load_time(d, 144, has_big_time)) } else { .None }
+    let device: Option<DeviceNumber> = if kind == .CharDevice || kind == .BlockDevice { .Some(load_device(data.bytes)) } else { .None }
+    Inode {
+        number,
+        kind,
+        mode: mode & 0x0FFF,
+        uid: std.bytes.load_u32_be(d, 8),
+        gid: std.bytes.load_u32_be(d, 12),
+        project: project_high << 16 | std.bytes.load_u16_be(d, 20).to_u32(),
+        links: if version == 1 { std.bytes.load_u16_be(d, 6).to_u32() } else { std.bytes.load_u32_be(d, 16) },
+        size,
+        blocks: std.bytes.load_u64_be(d, 64),
+        accessed: load_time(d, 32, has_big_time),
+        modified: load_time(d, 40, has_big_time),
+        changed: load_time(d, 48, has_big_time),
+        created,
+        generation: std.bytes.load_u32_be(d, 92),
+        device,
+        is_realtime: kind == .Regular && (std.bytes.load_u16_be(d, 90) & REALTIME_FLAG) != 0,
+        data,
+        attributes,
+    }
+}
+
+priv fn kind_of_mode(mode: u16) -> Option<FileKind> {
+    match mode >> 12 {
+        0x1 => .Some(.Fifo),
+        0x2 => .Some(.CharDevice),
+        0x4 => .Some(.Directory),
+        0x6 => .Some(.BlockDevice),
+        0x8 => .Some(.Regular),
+        0xA => .Some(.Symlink),
+        0xC => .Some(.Socket),
+        _ => .None,
+    }
+}
+
+/// How the contents are stored, if files of this kind can be stored that way.
+priv fn data_format(kind: FileKind, code: u8, at: u64) -> ForkFormat fails { Error } {
+    match kind {
+        .CharDevice | .BlockDevice | .Fifo | .Socket => if code == 0 { return .Device },
+        .Directory | .Symlink => if code >= 1 && code <= 3 { return fork_format(code) },
+        .Regular => if code == 2 || code == 3 { return fork_format(code) },
+    }
+    fail .Corrupt { what: "data fork format", at }
+}
+
+priv fn attribute_format(code: u8, at: u64) -> ForkFormat fails { Error } {
+    if code < 1 || code > 3 { fail .Corrupt { what: "attribute fork format", at } }
+    fork_format(code)
+}
+
+priv fn fork_format(code: u8) -> ForkFormat {
+    match code {
+        1 => .Local,
+        2 => .Extents,
+        _ => .Tree,
+    }
+}
+
+/// The time at `at`: signed 32-bit seconds and then nanoseconds, or with big time one count of
+/// nanoseconds that starts where the old range did, in 1901.
+priv fn load_time(d: [u8], at: u64, is_big: bool) -> Timestamp {
+    if is_big {
+        let total = std.bytes.load_u64_be(d, at)
+        return Timestamp {
+            seconds: (total / 1_000_000_000).to_i64() - 2_147_483_648,
+            nanos: (total % 1_000_000_000).to_u32(),
+        }
+    }
+    Timestamp {
+        seconds: std.bytes.load_u32_be(d, at).to_i32().to_i64(),
+        nanos: std.bytes.load_u32_be(d, at + 4),
+    }
+}
+
+/// A device number in the System V layout: 14 bits of major above 18 bits of minor.
+priv fn load_device(d: [u8]) -> DeviceNumber {
+    let packed = std.bytes.load_u32_be(d, 0)
+    DeviceNumber { major: packed >> 18, minor: packed & 0x3_FFFF }
+}

@@ -1,0 +1,32 @@
+/// Why this package could not answer. Failures of the underlying file arrive separately, as
+/// `std.sys.IoError`.
+namespace libxfs
+
+/// Why a filesystem, or something in it, could not be read. Everything on the device is untrusted:
+/// damage of any kind ends in one of these and never in a trap.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// The device does not start with an XFS superblock.
+    NotXfs,
+    /// The filesystem uses something this package cannot read.
+    Unsupported { feature: str },
+    /// The filesystem is marked as damaged; `xfs_repair` has to run first.
+    NeedsRepair,
+    /// The log may hold changes that are not in place yet, so the filesystem on the device may be
+    /// inconsistent. Mounting and unmounting it cleans the log; `Options.any_log` reads it anyway.
+    LogNotClean { state: LogState },
+    /// A structure breaks the format's rules: what is wrong, and the device byte it was read from.
+    Corrupt { what: str, at: u64 },
+    /// No directory entry, or extended attribute, has that name.
+    NotFound,
+    /// No inode in use has that number.
+    NoSuchInode { number: u64 },
+    /// The operation needs a directory.
+    NotDirectory,
+    /// The operation needs a regular file.
+    NotRegular,
+    /// The operation needs a symbolic link.
+    NotSymlink,
+    /// Resolving a path followed more than [[libxfs.MAX_SYMLINKS]] symbolic links.
+    SymlinkLoop,
+}

@@ -1,0 +1,235 @@
+/// The images in `fixtures/`, and the check that the reader agrees with what another
+/// implementation recorded about them. `fixtures/make.sh` rebuilds both.
+namespace libxfs.tests
+
+/// One file as the record describes it. Numbers it cannot know are 0.
+@derive(std.Eq, std.Show, std.Json)
+priv struct Record {
+    path: str,
+    kind: str,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    project: u32,
+    links: u32,
+    size: u64,
+    major: u32,
+    minor: u32,
+    mtime: i64,
+    mtime_nanos: u32,
+    ino: u64,
+    ctime: i64,
+    ctime_nanos: u32,
+    target: str,
+    samples: Vec<Sample>,
+    extents: Vec<Extent>,
+    xattrs: Vec<Xattr>,
+}
+
+/// The hash of some bytes of a file. Paths and symbolic link targets are in hexadecimal.
+@derive(std.Eq, std.Show, std.Json)
+priv struct Sample {
+    at: u64,
+    len: u64,
+    sha256: str,
+}
+
+/// Bytes of a file that have space on the device, from byte `device` on. The record has the first
+/// 1000 of a file, joined where they touch.
+@derive(std.Eq, std.Show, std.Json, Copy)
+priv struct Extent {
+    at: u64,
+    len: u64,
+    device: u64,
+    unwritten: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct Xattr {
+    name: str,
+    len: u64,
+    sha256: str,
+}
+
+priv const MAX_IMAGE: u64 = 67_108_864
+
+/// Unpacks `fixtures/NAME.img.zst`.
+priv fn load_image(name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    let packed = std.sys.Fs.read("fixtures/$name.img.zst")?
+    std.bytes.Bytes.from_vec(std.compress.zstd.decompress(packed, MAX_IMAGE)?)
+}
+
+priv fn load_records(name: str) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error, std.Malformed, std.json.Bad } {
+    let packed = std.sys.Fs.read("fixtures/$name.jsonl.zst")?
+    let text = std.text.from_utf8(std.compress.zstd.decompress(packed, MAX_IMAGE)?)?
+    let out: Vec<Record> = []
+    for line in text.lines() {
+        if !line.is_empty() { out.push(std.json.decode<Record>(line)?) }
+    }
+    out
+}
+
+/// A device that holds `image` in memory, read the way a shared mapping is.
+priv fn memory_device(move image: std.bytes.Bytes) -> libxfs.Device {
+    libxfs.Device.from_map(std.SharedReadMap.from_bytes(move image), 0)
+}
+
+priv fn open_fixture(name: str) -> libxfs.Filesystem needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error, libxfs.Error } {
+    libxfs.Filesystem.open(memory_device(load_image(name)?), libxfs.Options {})?
+}
+
+/// Reads every recorded file by path and every directory by listing, and compares.
+priv fn check_records(fs: libxfs.Filesystem, records: Vec<Record>) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, libxfs.Error, std.Malformed } {
+    let children: Map<str, Vec<str>> = Map.new()
+    for want in records {
+        let path = std.enc.hex_decode_vec(want.path)?
+        let inode = fs.resolve(path, .Keep)?
+        let got = describe(fs, inode, want)?
+        if got != want { std.test.fail_msg("${std.text.from_utf8_slice(path) ?? "?"}: got $got, recorded $want") }
+        if want.kind == "Directory" && !children.contains(want.path) { children.insert(want.path.clone(), []) }
+        if !want.path.is_empty() {
+            // "2f" can also straddle two bytes, so split on whole ones.
+            let slash = last_slash(path)
+            let parent = std.enc.hex_str(path.view_of()[0..slash ?? 0])
+            let leaf = std.enc.hex_str(path.view_of()[(if slash is .Some(at) { at + 1 } else { 0 })..path.len()])
+            let known = children.get_cloned(parent) ?? []
+            known.push("$leaf ${inode.number} ${want.kind}")
+            children.insert(parent, known)
+        }
+    }
+    for path in children.keys_view() {
+        let inode = fs.resolve(std.enc.hex_decode_vec(path)?, .Keep)?
+        let listed: Vec<str> = []
+        for e in fs.list(inode)? {
+            let kind = e.kind ?? fs.inode(e.inode)?.kind
+            listed.push("${std.enc.hex_str(e.name)} ${e.inode} ${kind_name(kind)}")
+        }
+        listed.sort()
+        let want = children.get_cloned(path) ?? []
+        want.sort()
+        if listed != want { std.test.fail_msg("listing of $path: got $listed, recorded $want") }
+    }
+}
+
+priv fn last_slash(path: [u8]) -> Option<u64> {
+    let i = path.len
+    while i > 0 {
+        i -= 1
+        if path[i] == 0x2F { return .Some(i) }
+    }
+    .None
+}
+
+priv fn kind_name(kind: libxfs.FileKind) -> str {
+    match kind {
+        .Regular => "Regular",
+        .Directory => "Directory",
+        .Symlink => "Symlink",
+        .CharDevice => "CharDevice",
+        .BlockDevice => "BlockDevice",
+        .Fifo => "Fifo",
+        .Socket => "Socket",
+    }
+}
+
+/// The stored segments of a file, joined and cut off as in the record.
+priv fn stored_extents(fs: libxfs.Filesystem, mut file: libxfs.File) -> Vec<Extent> needs { std.sys.Fs } fails { std.sys.IoError, libxfs.Error } {
+    let out: Vec<Extent> = []
+    let at: u64 = 0
+    while fs.segment(mut file, at)? is .Some(s) {
+        at += s.len
+        let (device, unwritten): (u64, bool) = match s.source {
+            .Device { at: from } => (from, false),
+            .Unwritten { at: from } => (from, true),
+            .Hole => continue,
+        }
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if out[last].unwritten == unwritten && out[last].at + out[last].len == s.at && out[last].device + out[last].len == device {
+                out[last].len += s.len
+                continue
+            }
+        }
+        if out.len() == 1000 { break }
+        out.push(Extent { at: s.at, len: s.len, device, unwritten })
+    }
+    out
+}
+
+/// What the reader says about `inode`, in the record's terms.
+priv fn describe(fs: libxfs.Filesystem, inode: libxfs.Inode, want: Record) -> Record needs { std.sys.Fs } fails { std.sys.IoError, libxfs.Error } {
+    let is_copied = want.ino == 0
+    let is_copied_root = is_copied && want.path.is_empty()
+    let samples: Vec<Sample> = []
+    let extents: Vec<Extent> = []
+    if inode.kind == .Regular {
+        let file = fs.open_file(inode)?
+        if !is_copied { extents = stored_extents(fs, mut file)? }
+        for s in want.samples {
+            let data = std.bytes.Bytes.new()
+            // Asks for one byte more, which only the end of the file may withhold.
+            let len = fs.read_at(mut file, s.at, s.len + 1, mut data)?
+            let kept = std.num.min(len, s.len)
+            samples.push(Sample { at: s.at, len: kept, sha256: digest(data.view_of()[0..kept]) })
+            if s.at + s.len == inode.size && len != s.len { samples.push(Sample { at: s.at, len, sha256: "past the end" }) }
+        }
+    }
+    let xattrs: Vec<Xattr> = []
+    for a in fs.attributes(inode)? {
+        let space = match a.space {
+            .User => "user",
+            .Trusted => "trusted",
+            .Security => "security",
+        }
+        let value = fs.attribute(inode, a.space, a.name)?
+        let same = fs.value(inode, a)?
+        let name = std.text.from_utf8_slice(a.name) ?? "not text"
+        xattrs.push(Xattr { name: "$space.$name", len: a.len, sha256: if same == value { digest(value) } else { "two values" } })
+    }
+    xattrs.sort_by { (a: Xattr, b: Xattr) -> Ordering => a.name.cmp(b.name) }
+    Record {
+        path: want.path.clone(),
+        kind: kind_name(inode.kind),
+        mode: inode.mode,
+        uid: inode.uid,
+        gid: inode.gid,
+        project: if inode.kind == .Regular || inode.kind == .Directory { inode.project } else { 0 },
+        links: inode.links,
+        size: if is_copied && inode.kind == .Directory { 0 } else { inode.size },
+        major: if inode.device is .Some(d) { d.major } else { 0 },
+        minor: if inode.device is .Some(d) { d.minor } else { 0 },
+        mtime: if is_copied_root { 0 } else { inode.modified.seconds },
+        mtime_nanos: if is_copied_root { 0 } else { inode.modified.nanos },
+        ino: if is_copied { 0 } else { inode.number },
+        ctime: if is_copied { 0 } else { inode.changed.seconds },
+        ctime_nanos: if is_copied { 0 } else { inode.changed.nanos },
+        target: if inode.kind == .Symlink { std.enc.hex_str(fs.read_link(inode)?) } else { "" },
+        samples,
+        extents,
+        xattrs,
+    }
+}
+
+priv fn digest(d: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(d)) }
+
+priv fn check_fixture(name: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.compress.zstd.Error, std.Malformed, std.json.Bad, libxfs.Error } {
+    let fs = open_fixture(name)?
+    defer libxfs.Filesystem.close(move fs)?
+    check_records(fs, load_records(name)?)?
+}
+
+test "agrees with Linux on a filesystem with today's defaults" { provide { std.sys.Host } { check_fixture("v5")? } }
+
+test "agrees with Linux on 1 KiB blocks and several allocation groups" { provide { std.sys.Host } { check_fixture("v5-1k")? } }
+
+test "agrees with Linux on the first version 5 format with 2 KiB inodes" { provide { std.sys.Host } { check_fixture("v5-old")? } }
+
+test "agrees with Linux on a metadata directory tree" { provide { std.sys.Host } { check_fixture("v5-new")? } }
+
+test "agrees with Linux on directory blocks in pieces" { provide { std.sys.Host } { check_fixture("v5-fragmented")? } }
+
+test "agrees with xfsprogs on version 4" { provide { std.sys.Host } { check_fixture("v4")? } }
+
+test "agrees with xfsprogs on version 4 with 512-byte blocks and no file types" { provide { std.sys.Host } { check_fixture("v4-512")? } }
+
+test "agrees with xfsprogs on a filesystem that ignores case" { provide { std.sys.Host } { check_fixture("ci")? } }

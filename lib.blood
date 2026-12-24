@@ -1,2 +1,6 @@
 /// Reads XFS filesystems from userspace.
+///
+/// Open a [[libxfs.Device]], then a [[libxfs.Filesystem]] on it. [[libxfs.Filesystem.resolve]] finds
+/// files by path; from an [[libxfs.Inode]] go on with [[libxfs.Filesystem.open_file]],
+/// [[libxfs.Filesystem.list]], [[libxfs.Filesystem.read_link]] or [[libxfs.Filesystem.attributes]].
 namespace libxfs

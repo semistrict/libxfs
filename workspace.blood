@@ -1,0 +1,5 @@
+/// The library and the command-line tool built on it.
+Workspace {
+    members: [".", "cli"]
+    toolchain: "0.0.22"
+}

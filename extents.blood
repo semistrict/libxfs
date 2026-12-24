@@ -1,0 +1,188 @@
+/// Extent maps: which device blocks hold which blocks of a file, directory or attribute fork.
+namespace libxfs
+
+/// `count` file blocks from `first`, stored in as many device blocks from `start`.
+@derive(Copy)
+priv struct Extent {
+    first: u64,
+    start: u64,
+    count: u64,
+    /// Allocated but never written, so it reads as zeros whatever the device holds there.
+    is_unwritten: bool,
+}
+
+/// The map of one fork. Small ones lie whole in the inode; larger ones are B+trees, of which only
+/// the most recently used leaf is kept.
+priv struct ExtentMap {
+    /// The inode the fork belongs to, and its position for errors.
+    owner: u64,
+    at: u64,
+    root: Option<TreeNode>,
+    leaf: Vec<Extent>,
+    /// The file blocks that `leaf` tells everything about: `leaf_first..leaf_end`.
+    leaf_first: u64,
+    leaf_end: u64,
+}
+
+/// An inner node: `children[i]` covers the file blocks from `keys[i]` up to the next key.
+priv struct TreeNode {
+    level: u32,
+    keys: Vec<u64>,
+    children: Vec<u64>,
+}
+
+/// What lies at a file block, and for how many blocks from there on.
+@derive(Copy)
+priv struct Run {
+    place: Place,
+    count: u64,
+}
+
+@derive(Copy)
+priv enum Place {
+    /// On the device, from this block.
+    Written { start: u64 },
+    /// On the device, from this block, but never written.
+    Unwritten { start: u64 },
+    Hole,
+}
+
+/// One more than the highest file block number an extent record can express.
+priv const FILE_BLOCKS_END: u64 = 1u64 << 54
+/// No real tree is this deep; levels also have to fall by one at each step.
+priv const MAX_TREE_LEVEL: u32 = 16
+priv const TREE_MAGIC_V4: u32 = 0x424D_4150 // "BMAP"
+priv const TREE_MAGIC_V5: u32 = 0x424D_4133 // "BMA3"
+
+/// A map of nothing.
+priv fn empty_map(owner: u64, at: u64) -> ExtentMap {
+    ExtentMap { owner, at, root: .None, leaf: [], leaf_first: 0, leaf_end: FILE_BLOCKS_END }
+}
+
+/// Starts using the map in `fork`, which holds extents or a tree.
+priv fn open_map(sb: Superblock, owner: u64, fork: StoredFork) -> ExtentMap fails { Error } {
+    let at = fork.at
+    match fork.format {
+        .Extents => {
+            if fork.extents > fork.bytes.len() / 16 { fail .Corrupt { what: "extent count", at } }
+            let leaf = parse_extents(sb, fork.bytes.view_of()[0..fork.extents * 16], 0, FILE_BLOCKS_END, at)?
+            ExtentMap { owner, at, root: .None, leaf, leaf_first: 0, leaf_end: FILE_BLOCKS_END }
+        }
+        .Tree => {
+            let d = fork.bytes.view_of()
+            if d.len < 4 { fail .Corrupt { what: "extent tree root", at } }
+            let level = std.bytes.load_u16_be(d, 0).to_u32()
+            if level == 0 || level > MAX_TREE_LEVEL { fail .Corrupt { what: "extent tree root level", at } }
+            let root = parse_node(d[4..d.len], level, std.bytes.load_u16_be(d, 2).to_u64(), 0, FILE_BLOCKS_END, at)?
+            ExtentMap { owner, at, root: .Some(root), leaf: [], leaf_first: 0, leaf_end: 0 }
+        }
+        .Device | .Local => fail .Corrupt { what: "fork has no extents", at },
+    }
+}
+
+/// What lies at file block `block`. A hole may be reported in parts.
+priv fn map_block(fs: Filesystem, mut map: ExtentMap, block: u64) -> Run needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if block >= FILE_BLOCKS_END { return Run { place: .Hole, count: std.u64.MAX - block } }
+    if block < map.leaf_first || block >= map.leaf_end { load_leaf(fs, mut map, block)? }
+    // The first extent that starts after `block`; the one before it may hold the block.
+    let after = map.leaf.view_of().partition_point { e => e.first <= block }
+    if after > 0 {
+        let e = map.leaf[after - 1]
+        let skip = block - e.first
+        if skip < e.count {
+            let start = e.start + skip
+            return Run { place: if e.is_unwritten { .Unwritten { start } } else { .Written { start } }, count: e.count - skip }
+        }
+    }
+    let end = if after < map.leaf.len() { map.leaf[after].first } else { map.leaf_end }
+    Run { place: .Hole, count: end - block }
+}
+
+/// Walks down the tree to the leaf that covers `block`.
+priv fn load_leaf(fs: Filesystem, mut map: ExtentMap, block: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(root) = map.root else { return }
+    let node = root.clone()
+    let first: u64 = 0
+    let end = FILE_BLOCKS_END
+    while true {
+        let after = node.keys.view_of().partition_point { key => key <= block }
+        if after < node.keys.len() { end = node.keys[after] }
+        if after == 0 {
+            map.leaf = []
+            break
+        }
+        first = node.keys[after - 1]
+        let child = node.children[after - 1]
+        if !holds_run(fs.sb, child, 1) { fail .Corrupt { what: "extent tree pointer", at: map.at } }
+        let at = block_position(fs.sb, child)
+        let d = read_block(fs, [Piece { at, len: fs.sb.block_size }], EXTENT_TREE_SEAL, map.owner)?
+        let magic = if is_v5(fs.sb) { TREE_MAGIC_V5 } else { TREE_MAGIC_V4 }
+        let level = std.bytes.load_u16_be(d, 4).to_u32()
+        if std.bytes.load_u32_be(d, 0) != magic || level != node.level - 1 { fail .Corrupt { what: "extent tree block", at } }
+        let count = std.bytes.load_u16_be(d, 6).to_u64()
+        let body = d.view_of()[(if is_v5(fs.sb) { 72 } else { 24 })..d.len()]
+        if level == 0 {
+            if count > body.len / 16 { fail .Corrupt { what: "extent tree leaf", at } }
+            map.leaf = parse_extents(fs.sb, body[0..count * 16], first, end, at)?
+            break
+        }
+        node = parse_node(body, level, count, first, end, at)?
+    }
+    map.leaf_first = first
+    map.leaf_end = end
+}
+
+/// Decodes an inner node from its keys onward. `d` has room for a fixed number of keys and then as
+/// many pointers, however few are in use. Keys have to rise within `first..end`.
+priv fn parse_node(d: [u8], level: u32, count: u64, first: u64, end: u64, at: u64) -> TreeNode fails { Error } {
+    let room = d.len / 16
+    if count == 0 || count > room { fail .Corrupt { what: "extent tree node", at } }
+    let keys: Vec<u64> = []
+    let children: Vec<u64> = []
+    let least = first
+    for i in 0..count {
+        let key = std.bytes.load_u64_be(d, i * 8)
+        if key < least || key >= end { fail .Corrupt { what: "extent tree key order", at } }
+        least = key + 1
+        keys.push(key)
+        children.push(std.bytes.load_u64_be(d, (room + i) * 8))
+    }
+    TreeNode { level, keys, children }
+}
+
+/// Decodes extent records, which have to rise without overlap within `first..end` and point at
+/// blocks that exist.
+priv fn parse_extents(sb: Superblock, d: [u8], first: u64, end: u64, at: u64) -> Vec<Extent> fails { Error } {
+    let out: Vec<Extent> = []
+    let least = first
+    for i in 0..d.len / 16 {
+        // From the top bit: 1 bit unwritten, 54 bits file block, 52 bits device block, 21 bits count.
+        let high = std.bytes.load_u64_be(d, i * 16)
+        let low = std.bytes.load_u64_be(d, i * 16 + 8)
+        let e = Extent {
+            first: (high >> 9) & (FILE_BLOCKS_END - 1),
+            start: (high & 0x1FF) << 43 | low >> 21,
+            count: low & 0x1F_FFFF,
+            is_unwritten: high >> 63 != 0,
+        }
+        if e.count == 0 || e.first < least || e.first >= end || e.count > end - e.first { fail .Corrupt { what: "extent order", at } }
+        if !holds_run(sb, e.start, e.count) { fail .Corrupt { what: "extent position", at } }
+        least = e.first + e.count
+        out.push(e)
+    }
+    out
+}
+
+/// The device ranges of `count` file blocks from `first`, all of which have to be written.
+priv fn map_pieces(fs: Filesystem, mut map: ExtentMap, first: u64, count: u64) -> Vec<Piece> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let out: Vec<Piece> = []
+    let done: u64 = 0
+    while done < count {
+        let run = map_block(fs, mut map, first + done)?
+        let .Written { start } = run.place else { fail .Corrupt { what: "missing metadata block", at: map.at } }
+        let blocks = std.num.min(run.count, count - done)
+        out.push(Piece { at: block_position(fs.sb, start), len: blocks * fs.sb.block_size })
+        done += blocks
+    }
+    out
+}

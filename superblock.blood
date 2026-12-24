@@ -1,0 +1,319 @@
+/// The superblock: the filesystem's size and shape, and which format features it uses.
+namespace libxfs
+
+/// The first sector of a filesystem, checked. Every later address calculation rests on these
+/// numbers, so a [[libxfs.Superblock]] only exists once they agree with each other.
+pub struct Superblock {
+    /// The format version, 4 or 5. Version 5 adds checksums and self-describing blocks.
+    pub version: u8,
+    pub uuid: [u8; 16],
+    /// At most 12 bytes, in no particular encoding.
+    pub label: Vec<u8>,
+    pub block_size: u64,
+    pub sector_size: u64,
+    pub inode_size: u64,
+    /// The size of one directory block, which is one or more filesystem blocks.
+    pub dir_block_size: u64,
+    /// Blocks in the data section, which holds everything but realtime file contents.
+    pub blocks: u64,
+    /// Free blocks when the superblock was last written; behind the truth on a mounted filesystem.
+    pub free_blocks: u64,
+    /// Blocks in the realtime section, 0 without one.
+    pub realtime_blocks: u64,
+    /// Allocation groups, and blocks in each but the last, which may be shorter.
+    pub group_count: u64,
+    pub group_blocks: u64,
+    /// Inodes allocated, and how many of those are free; also as last written.
+    pub inodes: u64,
+    pub free_inodes: u64,
+    pub root_inode: u64,
+    /// Whether names match without regard to ASCII and Latin-1 case.
+    pub ignores_case: bool,
+    /// The UUID stamped into version 5 metadata blocks. It differs from `uuid` after a UUID change.
+    priv meta_uuid: [u8; 16],
+    priv block_log: u32,
+    priv group_log: u32,
+    priv inodes_per_block_log: u32,
+    priv has_file_types: bool,
+    priv has_wide_projects: bool,
+    /// The log's first block, 0 when it is on another device, and its length in blocks.
+    priv log_start: u64,
+    priv log_blocks: u64,
+    priv has_log_v2: bool,
+    priv flags: u16,
+    priv flags2: u32,
+    priv ro_compat: u32,
+    priv incompat: u32,
+}
+
+priv const SB_MAGIC: u32 = 0x5846_5342 // "XFSB"
+priv const SB_CRC: u64 = 224
+priv const MIN_SECTOR: u64 = 512
+priv const MAX_SECTOR: u64 = 32_768
+
+// `versionnum`
+priv const V_NUMBER: u16 = 0x000F
+priv const V_NLINK: u16 = 0x0020
+priv const V_ALIGN: u16 = 0x0080
+priv const V_SHARED: u16 = 0x0200
+priv const V_LOGV2: u16 = 0x0400
+priv const V_EXTFLG: u16 = 0x1000
+priv const V_DIRV2: u16 = 0x2000
+priv const V_IGNORE_CASE: u16 = 0x4000
+priv const V_MORE: u16 = 0x8000
+priv const V4_NEEDS: u16 = 0x3000
+priv const V5_NEEDS: u16 = 0xB4A0
+
+// `features2`, meaningful when `V_MORE` is set
+priv const V2_LAZY_COUNT: u32 = 0x0002
+priv const V2_ATTR2: u32 = 0x0008
+priv const V2_WIDE_PROJECTS: u32 = 0x0080
+priv const V2_CRC: u32 = 0x0100
+priv const V2_FILE_TYPES: u32 = 0x0200
+priv const V4_KNOWN2: u32 = 0x028A
+priv const V5_NEEDS2: u32 = 0x018A
+
+// `features_incompat`: a reader that does not know one of these must stop
+priv const I_FILE_TYPES: u32 = 0x0001
+priv const I_META_UUID: u32 = 0x0004
+priv const I_NEEDS_REPAIR: u32 = 0x0010
+priv const I_KNOWN: u32 = 0x07FF
+
+/// A feature flag's bit and its name in `mkfs.xfs` or the kernel.
+priv struct FeatureName {
+    bit: u32,
+    name: str,
+}
+
+priv fn flag_names() -> Vec<FeatureName> {
+    [
+        FeatureName { bit: 0x0010, name: "attr" },
+        FeatureName { bit: 0x0040, name: "quota" },
+        FeatureName { bit: 0x0080, name: "align" },
+        FeatureName { bit: 0x0100, name: "dalign" },
+        FeatureName { bit: 0x0400, name: "logv2" },
+        FeatureName { bit: 0x0800, name: "sector" },
+        FeatureName { bit: 0x4000, name: "ascii-ci" },
+    ]
+}
+
+priv fn flag2_names() -> Vec<FeatureName> {
+    [
+        FeatureName { bit: V2_LAZY_COUNT, name: "lazy-count" },
+        FeatureName { bit: V2_ATTR2, name: "attr2" },
+        FeatureName { bit: V2_WIDE_PROJECTS, name: "projid32bit" },
+        FeatureName { bit: V2_CRC, name: "crc" },
+        FeatureName { bit: V2_FILE_TYPES, name: "ftype" },
+    ]
+}
+
+priv fn ro_compat_names() -> Vec<FeatureName> {
+    [
+        FeatureName { bit: 0x0001, name: "finobt" },
+        FeatureName { bit: 0x0002, name: "rmapbt" },
+        FeatureName { bit: 0x0004, name: "reflink" },
+        FeatureName { bit: 0x0008, name: "inobtcount" },
+    ]
+}
+
+priv fn incompat_names() -> Vec<FeatureName> {
+    [
+        FeatureName { bit: I_FILE_TYPES, name: "ftype" },
+        FeatureName { bit: 0x0002, name: "sparse" },
+        FeatureName { bit: I_META_UUID, name: "meta-uuid" },
+        FeatureName { bit: 0x0008, name: "bigtime" },
+        FeatureName { bit: I_NEEDS_REPAIR, name: "needsrepair" },
+        FeatureName { bit: 0x0020, name: "nrext64" },
+        FeatureName { bit: 0x0040, name: "exchange" },
+        FeatureName { bit: 0x0080, name: "parent" },
+        FeatureName { bit: 0x0100, name: "metadir" },
+        FeatureName { bit: 0x0200, name: "zoned" },
+        FeatureName { bit: 0x0400, name: "zone-gaps" },
+    ]
+}
+
+/// The names of the features in use, as `mkfs.xfs` spells them.
+pub fn Superblock.features(sb: Superblock) -> Vec<str> {
+    let out: Vec<str> = []
+    push_names(mut out, flag_names(), sb.flags.to_u32())
+    push_names(mut out, flag2_names(), sb.flags2)
+    push_names(mut out, ro_compat_names(), sb.ro_compat)
+    push_names(mut out, incompat_names(), sb.incompat)
+    out
+}
+
+priv fn push_names(mut out: Vec<str>, table: Vec<FeatureName>, bits: u32) {
+    for f in table {
+        if (bits & f.bit) != 0 { out.push(f.name.clone()) }
+    }
+}
+
+/// Whether metadata carries checksums and says where it belongs and to whom.
+@inline
+priv fn is_v5(sb: Superblock) -> bool { sb.version == 5 }
+
+/// Reads and checks the primary superblock.
+priv fn read_superblock(device: Device) -> Superblock needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    try { device_read(device, 0, MIN_SECTOR, mut head)? } catch {
+        // Too short to hold a superblock, so not a filesystem.
+        Error.Corrupt { .. } => fail .NotXfs,
+        _ => ?,
+    }
+    if std.bytes.load_u32_be(head, 0) != SB_MAGIC { fail .NotXfs }
+    let version = std.bytes.load_u16_be(head, 100) & V_NUMBER
+    if version != 4 && version != 5 { fail .Unsupported { feature: "format version $version" } }
+    if version == 4 { return parse_superblock(head)? }
+    let sector = std.bytes.load_u16_be(head, 102).to_u64()
+    if !is_power_between(sector, MIN_SECTOR, MAX_SECTOR) { fail bad_superblock("sector size") }
+    let whole = read_sealed(device, [Piece { at: 0, len: sector }], .Some(SB_CRC))?
+    parse_superblock(whole)?
+}
+
+/// Decodes the superblock in `d`, whose checksum has been dealt with.
+priv fn parse_superblock(d: [u8]) -> Superblock fails { Error } {
+    let flags = std.bytes.load_u16_be(d, 100)
+    let is_v5 = (flags & V_NUMBER) == 5
+    let flags2 = if (flags & V_MORE) != 0 { std.bytes.load_u32_be(d, 200) } else { 0 }
+    let ro_compat = if is_v5 { std.bytes.load_u32_be(d, 212) } else { 0 }
+    let incompat = if is_v5 { std.bytes.load_u32_be(d, 216) } else { 0 }
+    check_features(is_v5, flags, flags2, incompat)?
+
+    let block_log = d[120].to_u32()
+    let sector_log = d[121].to_u32()
+    let inode_log = d[122].to_u32()
+    let inodes_per_block_log = d[123].to_u32()
+    let group_log = d[124].to_u32()
+    let dir_log = d[192].to_u32()
+    let block_size = std.bytes.load_u32_be(d, 4).to_u64()
+    let sector_size = std.bytes.load_u16_be(d, 102).to_u64()
+    let inode_size = std.bytes.load_u16_be(d, 104).to_u64()
+    let min_block: u64 = if is_v5 { 1024 } else { 512 }
+    let min_inode: u64 = if is_v5 { 512 } else { 256 }
+    if !is_power_between(block_size, min_block, 65_536) || !is_log_of(block_log, block_size) { fail bad_superblock("block size") }
+    if !is_power_between(sector_size, MIN_SECTOR, MAX_SECTOR) || !is_log_of(sector_log, sector_size) || sector_size > block_size {
+        fail bad_superblock("sector size")
+    }
+    if !is_power_between(inode_size, min_inode, 2048) || !is_log_of(inode_log, inode_size) || inode_size > block_size {
+        fail bad_superblock("inode size")
+    }
+    if inodes_per_block_log != block_log - inode_log || std.bytes.load_u16_be(d, 106).to_u64() != block_size / inode_size {
+        fail bad_superblock("inodes per block")
+    }
+    if dir_log > 16 || dir_log + block_log > 16 { fail bad_superblock("directory block size") }
+
+    let blocks = std.bytes.load_u64_be(d, 8)
+    let group_blocks = std.bytes.load_u32_be(d, 84).to_u64()
+    let group_count = std.bytes.load_u32_be(d, 88).to_u64()
+    if group_blocks < 64 || group_count == 0 || !is_log_of(group_log, group_blocks) { fail bad_superblock("allocation group size") }
+    let earlier_groups = (group_count - 1) * group_blocks
+    if blocks <= earlier_groups || blocks > earlier_groups + group_blocks || blocks > std.i64.MAX.to_u64() >> block_log {
+        fail bad_superblock("block count")
+    }
+    if d[126] != 0 { fail .Unsupported { feature: "unfinished mkfs" } }
+
+    let log_start = std.bytes.load_u64_be(d, 48)
+    let log_blocks = std.bytes.load_u32_be(d, 96).to_u64()
+    let sb = Superblock {
+        version: if is_v5 { 5 } else { 4 },
+        uuid: load_uuid(d, 32),
+        label: load_label(d[108..120]),
+        block_size,
+        sector_size,
+        inode_size,
+        dir_block_size: block_size << dir_log,
+        blocks,
+        free_blocks: std.bytes.load_u64_be(d, 144),
+        realtime_blocks: std.bytes.load_u64_be(d, 16),
+        group_count,
+        group_blocks,
+        inodes: std.bytes.load_u64_be(d, 128),
+        free_inodes: std.bytes.load_u64_be(d, 136),
+        root_inode: std.bytes.load_u64_be(d, 56),
+        ignores_case: (flags & V_IGNORE_CASE) != 0,
+        meta_uuid: load_uuid(d, if (incompat & I_META_UUID) != 0 { 248 } else { 32 }),
+        block_log,
+        group_log,
+        inodes_per_block_log,
+        has_file_types: if is_v5 { (incompat & I_FILE_TYPES) != 0 } else { (flags2 & V2_FILE_TYPES) != 0 },
+        has_wide_projects: (flags2 & V2_WIDE_PROJECTS) != 0,
+        log_start,
+        log_blocks,
+        has_log_v2: (flags & V_LOGV2) != 0,
+        flags,
+        flags2,
+        ro_compat,
+        incompat,
+    }
+    if log_blocks == 0 || (log_start != 0 && !holds_run(sb, log_start, log_blocks)) { fail bad_superblock("log position") }
+    if inode_position(sb, sb.root_inode) is .None { fail bad_superblock("root inode number") }
+    sb
+}
+
+/// Refuses what this package would misread. Unknown read-only-compatible features are fine by
+/// definition: they only bind writers.
+priv fn check_features(is_v5: bool, flags: u16, flags2: u32, incompat: u32) fails { Error } {
+    if (flags & V_SHARED) != 0 { fail .Unsupported { feature: "shared version bit" } }
+    if !is_v5 {
+        if (flags & V4_NEEDS) != V4_NEEDS { fail .Unsupported { feature: "version 1 directories or extents" } }
+        let unknown = flags2 & ~V4_KNOWN2
+        if unknown != 0 { fail .Unsupported { feature: "version 4 feature bits $unknown" } }
+        return
+    }
+    if (flags & V5_NEEDS) != V5_NEEDS || (flags2 & V5_NEEDS2) != V5_NEEDS2 { fail bad_superblock("version 5 feature bits") }
+    if (incompat & I_NEEDS_REPAIR) != 0 { fail .NeedsRepair }
+    let unknown = incompat & ~I_KNOWN
+    if unknown != 0 { fail .Unsupported { feature: "incompatible feature bits $unknown" } }
+}
+
+priv fn bad_superblock(what: str) -> Error { .Corrupt { what: "superblock $what", at: 0 } }
+
+priv fn is_power_between(x: u64, low: u64, high: u64) -> bool { x >= low && x <= high && (x & (x - 1)) == 0 }
+
+/// Whether `log` is the base-2 logarithm of `x`, rounded up.
+priv fn is_log_of(log: u32, x: u64) -> bool { log < 32 && 1u64 << log >= x && (log == 0 || 1u64 << (log - 1) < x) }
+
+priv fn load_uuid(d: [u8], at: u64) -> [u8; 16] {
+    let out = [0u8; 16]
+    for i in 0..16 { out[i] = d[at + i] }
+    out
+}
+
+/// The label up to its first NUL.
+priv fn load_label(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in d {
+        if b == 0 { break }
+        out.push(b)
+    }
+    out
+}
+
+// ── Addresses ────────────────────────────────────────────────────────────────────────────────
+//
+// A filesystem block number holds a group number above `group_log` bits of block within the group,
+// and an inode number holds its block's number above `inodes_per_block_log` bits. Groups are rarely
+// a power of two long, so block numbers have gaps and only these functions turn them into bytes.
+
+/// Whether `count` blocks from block number `start` all exist, inside one allocation group.
+priv fn holds_run(sb: Superblock, start: u64, count: u64) -> bool {
+    let group = start >> sb.group_log
+    if group >= sb.group_count { return false }
+    let first = start & ((1u64 << sb.group_log) - 1)
+    let length = if group == sb.group_count - 1 { sb.blocks - group * sb.group_blocks } else { sb.group_blocks }
+    first < length && count <= length - first
+}
+
+/// The device byte where block number `block`, which must exist, begins.
+priv fn block_position(sb: Superblock, block: u64) -> u64 {
+    let first = block & ((1u64 << sb.group_log) - 1)
+    ((block >> sb.group_log) * sb.group_blocks + first) << sb.block_log
+}
+
+/// The device byte where inode `number` begins, or `.None` when no such inode can exist.
+priv fn inode_position(sb: Superblock, number: u64) -> Option<u64> {
+    let block = number >> sb.inodes_per_block_log
+    if number == 0 || !holds_run(sb, block, 1) { return .None }
+    let slot = number & ((1u64 << sb.inodes_per_block_log) - 1)
+    .Some(block_position(sb, block) + slot * sb.inode_size)
+}

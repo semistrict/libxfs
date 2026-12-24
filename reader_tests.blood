@@ -1,0 +1,242 @@
+/// What the reader promises beyond matching the records: paths, sources of bytes, other backings,
+/// and which filesystems it declines.
+namespace libxfs.tests
+
+/// Why `image` does not open, or `.None` if it does.
+priv fn open_error(move image: std.bytes.Bytes) -> Option<libxfs.Error> needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        let fs = libxfs.Filesystem.open(memory_device(move image), libxfs.Options {})?
+        libxfs.Filesystem.close(move fs)?
+        .None
+    } catch {
+        std.sys.IoError { path, .. } => host_failed(path),
+        e => .Some(e),
+    }
+}
+
+/// Stands for no answer at all: these filesystems are in memory, where reading cannot fail.
+priv fn host_failed(path: str) -> Option<libxfs.Error> needs { std.test.Asserts } {
+    std.test.fail_msg("the host could not read $path")
+    .None
+}
+
+/// Whether `path` resolves, and to which inode, or why not.
+priv fn resolved(fs: libxfs.Filesystem, path: str, last: libxfs.LastLink) -> Result<u64, libxfs.Error> needs { std.sys.Fs, std.test.Asserts } {
+    try { .Ok(fs.resolve(path, last)?.number) } catch {
+        std.sys.IoError { path: file, .. } => .Err(host_failed(file) ?? .NotFound),
+        e => .Err(e),
+    }
+}
+
+test "paths follow links, dots and slashes like Linux does" {
+    provide { std.sys.Host } {
+        let fs = open_fixture("v5")?
+        defer libxfs.Filesystem.close(move fs)?
+        let root = fs.root()?.number
+        let deep = fs.resolve("a/b/c/deep", .Keep)?.number
+        let hello = fs.resolve("/hello.txt", .Keep)?.number
+        for path in ["", "/", ".", "..", "/../..", "a/..", "a/b/../..", "a/b/c/../../../."] { assert resolved(fs, path, .Keep) == .Ok(root) }
+        for path in ["//a///b/./c/deep", "a/b/c/../c/deep", "link-absolute", "a/b/link-dir/c/deep", "a/b/link-dir/link-dir/../b/c/deep"] {
+            assert resolved(fs, path, .Follow) == .Ok(deep)
+        }
+        for path in ["link-short", "link-long", "../hello.txt"] { assert resolved(fs, path, .Follow) == .Ok(hello) }
+        assert fs.resolve("link-short", .Keep)?.kind == .Symlink
+        for path in ["hello.txt/", "hello.txt/.", "hello.txt/..", "hello.txt/x", "link-short/"] {
+            assert resolved(fs, path, .Follow) == .Err(.NotDirectory)
+        }
+        for path in ["missing", "a/missing/b", "HELLO.TXT", "leaf/leaf entry number 0000"] { assert resolved(fs, path, .Follow) == .Err(.NotFound) }
+        assert resolved(fs, "link-dangling", .Follow) == .Err(.NotFound)
+        assert resolved(fs, "loop-1", .Follow) == .Err(.SymlinkLoop)
+    }
+}
+
+test "case only stops mattering on filesystems made to ignore it" {
+    provide { std.sys.Host } {
+        let fs = open_fixture("ci")?
+        defer libxfs.Filesystem.close(move fs)?
+        assert fs.resolve("Hello.TXT", .Keep)?.number == fs.resolve("hello.txt", .Keep)?.number
+        assert resolved(fs, "NODE/Node Entry NUMBER 01234", .Keep) is .Ok(_)
+        assert resolved(fs, "node/node entry number 99999", .Keep) == .Err(.NotFound)
+    }
+}
+
+test "segments cover a file exactly, and from the middle of a block too" {
+    provide { std.sys.Host } {
+        let image = load_image("v5")?
+        let fs = libxfs.Filesystem.open(memory_device(image.clone()), libxfs.Options {})?
+        defer libxfs.Filesystem.close(move fs)?
+        for path in ["hello.txt", "sparse.bin", "huge.bin", "unwritten.bin", "scattered.bin", "empty"] {
+            let file = fs.open_file(fs.resolve(path, .Keep)?)?
+            let at: u64 = 0
+            while fs.segment(mut file, at)? is .Some(s) {
+                assert s.at == at && s.len > 0
+                at += s.len
+            }
+            assert at == file.size
+        }
+        let file = fs.open_file(fs.resolve("hello.txt", .Keep)?)?
+        let .Some(s) = fs.segment(mut file, 7)? else { fail libxfs.Error.NotFound }
+        let .Device { at } = s.source else { fail libxfs.Error.NotFound }
+        assert s.len == 4 && std.bytes.eq(image.view_range(at, at + s.len), "xfs\n")
+    }
+}
+
+test "a filesystem can start partway into a file or a live mapping of it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("libxfs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("disk")?
+        let start: u64 = 1_048_576 + 512
+        let disk = std.bytes.Bytes.zeroed(start)
+        disk.push_bytes(load_image("v5-fragmented")?)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move disk))?
+        let records = load_records("v5-fragmented")?
+
+        let by_reads = libxfs.Filesystem.open(libxfs.Device.from_fd(std.sys.Fs.open(path, .Read)?, start), libxfs.Options {})?
+        defer libxfs.Filesystem.close(move by_reads)?
+        check_records(by_reads, records)?
+
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        let map = std.sys.Fs.mmap_shm_ro_fd(fd)?
+        assert map.is_live()
+        let by_map = libxfs.Filesystem.open(libxfs.Device.from_map(move map, start), libxfs.Options {})?
+        defer libxfs.Filesystem.close(move by_map)?
+        check_records(by_map, records)?
+    }
+}
+
+test "operations on the wrong kind of file say so" {
+    provide { std.sys.Host } {
+        let fs = open_fixture("v5")?
+        defer libxfs.Filesystem.close(move fs)?
+        let file = fs.resolve("hello.txt", .Keep)?
+        assert (try { fs.list(file)?.len() } catch { libxfs.Error.NotDirectory => 7, _ => ? }) == 7
+        assert (try { fs.read_link(file)?.len() } catch { libxfs.Error.NotSymlink => 7, _ => ? }) == 7
+        assert (try { fs.open_file(fs.root()?)?.size } catch { libxfs.Error.NotRegular => 7, _ => ? }) == 7
+        assert (try { fs.inode(0)?.number } catch { libxfs.Error.NoSuchInode { number } => number + 7, _ => ? }) == 7
+        assert (try { fs.inode(std.u64.MAX)?.number } catch { libxfs.Error.NoSuchInode { .. } => 7, _ => ? }) == 7
+        assert (try { fs.attribute(file, .User, "missing")?.len() } catch { libxfs.Error.NotFound => 7, _ => ? }) == 7
+    }
+}
+
+// ── Logs ─────────────────────────────────────────────────────────────────────────────────────
+
+test "a crashed or frozen filesystem needs asking for" {
+    provide { std.sys.Host } {
+        for name in ["dirty", "dirty-frozen"] {
+            assert open_error(load_image(name)?) == .Some(.LogNotClean { state: .Dirty })
+            let fs = libxfs.Filesystem.open(memory_device(load_image(name)?), libxfs.Options { any_log: true })?
+            defer libxfs.Filesystem.close(move fs)?
+            assert fs.log_state() == .Dirty
+            // Written and settled before either happened.
+            let file = fs.open_file(fs.resolve("settled", .Keep)?)?
+            let data = std.bytes.Bytes.new()
+            let _ = fs.read_at(mut file, 0, 100, mut data)?
+            assert std.bytes.eq(data, "on disk\n")
+        }
+    }
+}
+
+/// Rewrites the log of `image` as if it had gone round before: the note of an unmount, which takes
+/// `size` units with a flags byte of `flags`, now ends at unit `head`.
+priv fn write_log(mut image: std.bytes.Bytes, head: u64, flags: u8) {
+    let units = std.bytes.load_u32_be(image, 96).to_u64() * 8
+    let start = std.bytes.load_u64_be(image, 48) * 4096
+    for unit in 0..units {
+        let at = start + unit * 512
+        // Units before the head are one lap ahead.
+        image.put_u32_be(at, if unit < head { 6 } else { 5 })
+    }
+    let size: u64 = 4
+    let header = start + (head + units - size) % units * 512
+    let lap: u32 = if head >= size { 6 } else { 5 }
+    image.put_u32_be(header, 0xFEED_BABE)
+    image.put_u32_be(header + 4, lap)
+    image.put_u32_be(header + 8, 2)
+    image.put_u32_be(header + 12, 3 * 512)
+    image.put_u32_be(header + 40, 1)
+    image.put_u32_be(header + 320, 32_768)
+    image.set(start + (head + units - size + 1) % units * 512 + 9, flags)
+}
+
+test "the note of an unmount counts wherever in the ring it lies" {
+    provide { std.sys.Host } {
+        let image = load_image("v5")?
+        let units = std.bytes.load_u32_be(image, 96).to_u64() * 8
+        for head in [0u64, 1, 2, 3, 4, 5, 700, units / 2, units - 1] {
+            write_log(mut image, head, 0x20)
+            assert open_error(image.clone()) is .None
+            write_log(mut image, head, 0x01)
+            assert open_error(image.clone()) == .Some(.LogNotClean { state: .Dirty })
+        }
+    }
+}
+
+// ── What does not open ───────────────────────────────────────────────────────────────────────
+
+/// `image` with the 32-bit number at `at` of its superblock replaced, and the checksum made right.
+priv fn with_superblock_word(image: std.bytes.Bytes, at: u64, value: u32) -> std.bytes.Bytes {
+    let out = image.clone()
+    out.put_u32_be(at, value)
+    seal(mut out, 0, std.bytes.load_u16_be(image, 102).to_u64(), 224)
+    out
+}
+
+/// Makes the checksum at `crc` of the block at `at` match its contents.
+priv fn seal(mut image: std.bytes.Bytes, at: u64, len: u64, crc: u64) {
+    image.put_u32_le(at + crc, 0)
+    image.put_u32_le(at + crc, std.hash.crc32c(image.view_range(at, at + len)))
+}
+
+test "features this reader does not know stop it only if they have to" {
+    provide { std.sys.Host } {
+        let image = load_image("v5")?
+        let ro_compat = std.bytes.load_u32_be(image, 212)
+        let incompat = std.bytes.load_u32_be(image, 216)
+        assert open_error(with_superblock_word(image, 212, ro_compat | 0x8000_0000)) is .None
+        assert open_error(with_superblock_word(image, 216, incompat | 0x8000_0000)) is .Some(.Unsupported { .. })
+        assert open_error(with_superblock_word(image, 216, incompat | 0x10)) == .Some(.NeedsRepair)
+    }
+}
+
+test "what is not a whole XFS filesystem does not open" {
+    provide { std.sys.Host } {
+        assert open_error(std.bytes.Bytes.new()) == .Some(.NotXfs)
+        assert open_error(std.bytes.Bytes.zeroed(100_000)) == .Some(.NotXfs)
+        let image = load_image("v5")?
+        let short = image.clone()
+        short.truncate(image.len() - 1)
+        assert open_error(move short) is .Some(.Corrupt { .. })
+        let flipped = image.clone()
+        flipped.set(300, image.byte(300) ^ 1)
+        assert open_error(move flipped) == .Some(.Corrupt { what: "checksum mismatch", at: 0 })
+    }
+}
+
+/// Spoils the first read of every block, as a writer caught in the middle would.
+priv layer TornReads(seen: std.sync.Shared<std.sync.Mutex<Set<u64>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let before = into.len()
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if n > 200 && (seen.with_mutex { s => s.insert(at) }) { into.set(before + n / 2, into.byte(before + n / 2) ^ 0xFF) }
+        n
+    }
+    ..
+}
+
+test "a block caught while it was being written is read again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("libxfs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("disk")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(load_image("v5")?))?
+        let seen = std.sync.Shared.new_mutex(Set.new<u64>())
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { TornReads(seen) } {
+            let fs = libxfs.Filesystem.open(libxfs.Device.open(path)?, libxfs.Options { any_log: true })?
+            defer libxfs.Filesystem.close(move fs)?
+            assert fs.list(fs.resolve("node", .Keep)?)?.len() == 750
+        }
+    }
+}

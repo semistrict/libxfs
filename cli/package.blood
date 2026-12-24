@@ -1,0 +1,8 @@
+/// `xfsread`: looks inside XFS filesystems from the command line.
+Package {
+    name: "xfsread"
+    entry: "xfsread.main"
+    deps: [Dep { name: "libxfs", caps: [.Fs] }]
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio]
+}

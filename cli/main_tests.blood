@@ -1,0 +1,44 @@
+/// The command-line tool, run on real images with its output captured.
+namespace xfsread
+
+/// What `command` printed on a fixture unpacked to a real file, and its exit status.
+priv fn output_of(name: str, command: |str| -> Command) -> (str, str, u8) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.compress.zstd.Error, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("xfsread")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let image = dir.join("disk")?
+    std.sys.Fs.write(image, std.compress.zstd.decompress(std.sys.Fs.read("fixtures/$name.img.zst")?, 67_108_864)?)?
+    provide { std.sys.Stdio.Capture } {
+        let status = run(command(image))
+        (std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?.replace(image, "IMAGE"), status)
+    }
+}
+
+test "ls lists names safely, and in full on request" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let (names, _, status) = output_of("v4") { image => .Ls { image: image.clone(), at: .Some("short"), long: false, any_log: false } }?
+        assert status == 0
+        let lines = names.lines()
+        lines.sort()
+        assert lines == ["\\xff\\xfe not utf-8", "one", "two"]
+        let (owned, _, _) = output_of("v5") { image => .Ls { image: image.clone(), at: .Some("owned"), long: true, any_log: false } }?
+        assert owned == "-rwsr-s--x 1 4000000000 3000000000 1 2100-01-01T00:00:00.000000001Z owned\n"
+        let (link, _, _) = output_of("v5") { image => .Ls { image: image.clone(), at: .Some("link-short"), long: true, any_log: false } }?
+        assert link.starts_with("lrwxrwxrwx 1 0 0 9 ") && link.ends_with(" link-short -> hello.txt\n")
+    }
+}
+
+test "cat follows links and copies every byte" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert output_of("v5") { image => .Cat { image: image.clone(), at: "link-long", any_log: false } }? == ("hello, xfs\n", "", 0)
+    }
+}
+
+test "failures name what they are about" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert output_of("v5") { image => .Cat { image: image.clone(), at: "missing", any_log: false } }? == ("", "xfsread: missing: no such file\n", 1)
+        let (_, message, status) = output_of("dirty") { image => .Info { image: image.clone(), any_log: false } }?
+        assert status == 1 && message.starts_with("xfsread: IMAGE: in use or not cleanly unmounted")
+        let (info, _, ok) = output_of("dirty") { image => .Info { image: image.clone(), any_log: true } }?
+        assert ok == 0 && info.contains("log        not clean\n")
+    }
+}

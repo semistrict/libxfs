@@ -1,0 +1,85 @@
+/// Symbolic links, and finding files by path.
+namespace libxfs
+
+/// Symbolic links followed for one path before giving up, as on Linux.
+pub const MAX_SYMLINKS: u64 = 40
+
+/// What to do when a path ends in a symbolic link.
+@derive(std.Eq, std.Show, Copy)
+pub enum LastLink {
+    /// Go on to what it points at.
+    Follow,
+    /// Stop at the link itself.
+    Keep,
+}
+
+/// The target of symbolic link `inode`, as stored.
+pub fn Filesystem.read_link(fs: Filesystem, inode: Inode) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if inode.kind != .Symlink { fail .NotSymlink }
+    let at = inode.data.at
+    if inode.size == 0 { fail .Corrupt { what: "empty symbolic link", at } }
+    if inode.data.format == .Local {
+        if inode.size > inode.data.bytes.len() { fail .Corrupt { what: "symbolic link length", at } }
+        return inode.data.bytes.view_of()[0..inode.size].to_vec()
+    }
+    let map = open_map(fs.sb, inode.number, inode.data)?
+    let header: u64 = if is_v5(fs.sb) { REMOTE_HEADER } else { 0 }
+    let blocks = (inode.size + fs.sb.block_size - header - 1) / (fs.sb.block_size - header)
+    let out: Vec<u8> = []
+    // Each contiguous run has one header and one checksum, however many blocks it is long.
+    for piece in map_pieces(fs, mut map, 0, blocks)? {
+        let d = read_block(fs, [piece], REMOTE_SEAL, inode.number)?
+        let part = std.num.min(inode.size - out.len(), piece.len - header)
+        if header != 0 { check_remote_header(d, 0x5853_4C4D, out.len(), part, piece.at)? } // "XSLM"
+        out.push_bytes(d.view_of()[header..header + part])
+    }
+    if out.len() != inode.size { fail .Corrupt { what: "symbolic link length", at } }
+    out
+}
+
+/// The file at `path`, whether or not that starts with `/`: there is no directory to start from but
+/// the root. Symbolic links on the way are followed, with absolute ones starting over at this
+/// filesystem's root, and `..` at the root stays there.
+pub fn Filesystem.resolve(fs: Filesystem, path: [u8], last: LastLink) -> Inode needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // The directories walked through, so `..` needs no reading, and the names still to come, last
+    // first.
+    let trail: Vec<Inode> = [fs.root()?]
+    let names: Vec<Vec<u8>> = []
+    push_names_of(path, mut names)
+    let links: u64 = 0
+    while !names.is_empty() {
+        let name = names.pop() catch { NotFound => break }
+        let here = trail.len() - 1
+        if trail[here].kind != .Directory { fail .NotDirectory }
+        if name.is_empty() || std.bytes.eq(name, ".") { continue }
+        if std.bytes.eq(name, "..") {
+            if here > 0 { trail.truncate(here) }
+            continue
+        }
+        let directory = fs.open_directory(trail[here])?
+        let child = fs.inode(fs.find(mut directory, name)?)?
+        if child.kind == .Symlink && (last == .Follow || !names.is_empty()) {
+            links += 1
+            if links > MAX_SYMLINKS { fail .SymlinkLoop }
+            let target = fs.read_link(child)?
+            if target[0] == 0x2F { trail.truncate(1) }
+            push_names_of(target, mut names)
+            continue
+        }
+        trail.push(child)
+    }
+    trail.pop() catch { NotFound => fs.root()? }
+}
+
+/// Adds the parts of `path` between slashes, last first. Empty parts stand for the directory they
+/// are in, so that `file/` is refused like `file/.`.
+priv fn push_names_of(path: [u8], mut names: Vec<Vec<u8>>) {
+    let end = path.len
+    while true {
+        let start = end
+        while start > 0 && path[start - 1] != 0x2F { start -= 1 }
+        names.push(path[start..end].to_vec())
+        if start == 0 { break }
+        end = start - 1
+    }
+}
