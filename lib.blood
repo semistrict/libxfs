@@ -1,0 +1,2 @@
+/// Reads XFS filesystems from userspace.
+namespace libxfs
