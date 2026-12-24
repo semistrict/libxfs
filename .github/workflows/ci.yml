@@ -26,6 +26,14 @@ jobs:
       - run: ./blood lint
       - run: ./blood test --release --slowest 10
 
+  markdown:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # To fix what this finds: uvx rumdl@0.4.4 check --fix .
+      - run: pipx run rumdl==0.4.4 check .
+
   live:
     name: Compare with a running kernel
     runs-on: ubuntu-latest
