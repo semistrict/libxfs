@@ -1,0 +1,73 @@
+/// Where the filesystem's bytes come from: a file or block device, or memory another party may be
+/// writing.
+namespace libxfs
+
+/// A run of bytes holding one filesystem. `linear`: opening a [[libxfs.Filesystem]] takes it over,
+/// otherwise end it with [[libxfs.Device.close]].
+pub linear struct Device {
+    priv backing: Backing,
+    /// Where byte 0 of the filesystem lies in the backing.
+    priv start: u64,
+}
+
+priv linear enum Backing {
+    File { fd: std.os.Fd },
+    Mapped { map: std.SharedReadMap },
+}
+
+/// Opens an image file or block device for positional reads.
+pub fn Device.open(path: str) -> Device needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    Device.from_fd(move fd, 0)
+}
+
+/// Reads the filesystem that starts `start` bytes into the file open as `fd`.
+pub fn Device.from_fd(move fd: std.os.Fd, start: u64) -> Device {
+    Device { backing: .File { fd: move fd }, start }
+}
+
+/// Reads the filesystem that starts `start` bytes into shared memory, such as a DAX window that a
+/// mounted filesystem is also using. Bytes are only ever copied out, checked and parsed from the
+/// copy, so a writer on the other side cannot change them in between.
+pub fn Device.from_map(move map: std.SharedReadMap, start: u64) -> Device {
+    Device { backing: .Mapped { map: move map }, start }
+}
+
+/// Releases the file or mapping.
+pub fn Device.close(move device: Device) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Device { backing, .. } = move device
+    match move backing {
+        .File { fd } => std.sys.Fs.close(move fd)?,
+        .Mapped { map } => {
+            try { std.SharedReadMap.close(move map)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "shared map"),
+            }
+        }
+    }
+}
+
+/// Appends exactly `len` bytes from filesystem byte `at`.
+priv fn device_read(device: Device, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let room = std.u64.MAX - device.start
+    if at > room || len > room - at { fail past_end(at) }
+    let from = device.start + at
+    match device.backing {
+        .File { fd } => {
+            // The host counts file offsets in signed 64-bit numbers.
+            if from > std.i64.MAX.to_u64() - len { fail past_end(at) }
+            let before = into.len()
+            if std.sys.Fs.read_at(fd, from, len, mut into)? != len {
+                into.truncate(before)
+                fail past_end(at)
+            }
+        }
+        .Mapped { map } => {
+            if from > map.len() || len > map.len() - from { fail past_end(at) }
+            let before = into.len()
+            into.resize(before + len, 0)
+            let _ = map.copy_out(from, mut into.slice_mut(before, before + len))
+        }
+    }
+}
+
+priv fn past_end(at: u64) -> Error { .Corrupt { what: "reaches past the end of the device", at } }

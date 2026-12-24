@@ -1,0 +1,253 @@
+/// `xfsread`: looks inside an XFS image or block device without mounting it.
+namespace xfsread
+
+/// Looks inside an XFS image or block device without mounting it.
+@derive(cli.Command)
+priv enum Command {
+    /// Print the filesystem's size, shape and features.
+    @cli.Command(help: "Print the filesystem's size, shape and features")
+    Info {
+        @cli.Command(positional: true, value_name: "IMAGE", help: "Image file or block device") image: str,
+        @cli.Command(help: "Go on even if the log is not clean; what is in it is ignored") any_log: bool,
+    },
+    /// List a directory, or name a file.
+    @cli.Command(help: "List a directory, or name a file")
+    Ls {
+        @cli.Command(positional: true, value_name: "IMAGE", help: "Image file or block device") image: str,
+        @cli.Command(positional: true, value_name: "PATH", help: "Path inside the filesystem (default: /)") at: Option<str>,
+        @cli.Command(short: "l", help: "Also show type, mode, owner, size and time") long: bool,
+        @cli.Command(help: "Go on even if the log is not clean; what is in it is ignored") any_log: bool,
+    },
+    /// Print everything the inode says about a file, without following a final link.
+    @cli.Command(help: "Print everything the inode says about a file, without following a final link")
+    Stat {
+        @cli.Command(positional: true, value_name: "IMAGE", help: "Image file or block device") image: str,
+        @cli.Command(positional: true, value_name: "PATH", help: "Path inside the filesystem") at: str,
+        @cli.Command(help: "Go on even if the log is not clean; what is in it is ignored") any_log: bool,
+    },
+    /// Write a file's contents to standard output.
+    @cli.Command(help: "Write a file's contents to standard output")
+    Cat {
+        @cli.Command(positional: true, value_name: "IMAGE", help: "Image file or block device") image: str,
+        @cli.Command(positional: true, value_name: "PATH", help: "Path inside the filesystem") at: str,
+        @cli.Command(help: "Go on even if the log is not clean; what is in it is ignored") any_log: bool,
+    },
+}
+
+/// Bytes read and written at a time by `cat`.
+priv const CHUNK: u64 = 1_048_576
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { cli.run_as<Command>("xfsread", "xfsread 0.1.0") { command => run(command) } }
+}
+
+/// Does what `command` says and answers the exit status.
+priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (image, any_log): (str, bool) = match command {
+        .Info { image, any_log } | .Ls { image, any_log, .. } | .Stat { image, any_log, .. } | .Cat { image, any_log, .. } => (image.clone(), any_log),
+    }
+    // What a failure is about.
+    let subject = image.clone()
+    try {
+        let fs = libxfs.Filesystem.open(libxfs.Device.open(image)?, libxfs.Options { any_log })?
+        defer libxfs.Filesystem.close(move fs)?
+        match command {
+            .Info { .. } => print_info(fs)?,
+            .Ls { at, long, .. } => {
+                subject = at.clone() ?? "/"
+                list(fs, subject, long)?
+            }
+            .Stat { at, .. } => {
+                subject = at.clone()
+                print_stat(fs, at)?
+            }
+            .Cat { at, .. } => {
+                subject = at.clone()
+                copy_out(fs, at)?
+            }
+        }
+        0
+    } catch {
+        // Whoever read our output has seen enough.
+        std.sys.IoError { kind, .. } if kind is .BrokenPipe => 0,
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("xfsread: $path: $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("xfsread: $subject: ${explain(e)}")
+            1
+        }
+    }
+}
+
+priv fn explain(e: libxfs.Error) -> str {
+    match e {
+        .NotXfs => "not an XFS filesystem",
+        .Unsupported { feature } => "not supported: $feature",
+        .NeedsRepair => "marked as damaged; run xfs_repair first",
+        .LogNotClean { state: .External } => "the log is on another device, so recent changes may be missing; use --any-log to read it anyway",
+        .LogNotClean { .. } => "in use or not cleanly unmounted, so recent changes may be missing; use --any-log to read it anyway",
+        .Corrupt { what, at } => "damaged at byte $at: $what",
+        .NotFound => "no such file",
+        .NoSuchInode { number } => "points at inode $number, which is not in use",
+        .NotDirectory => "not a directory",
+        .NotRegular => "not a regular file",
+        .NotSymlink => "not a symbolic link",
+        .SymlinkLoop => "too many symbolic links",
+    }
+}
+
+priv fn print_info(fs: libxfs.Filesystem) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sb = fs.superblock()
+    let log = match fs.log_state() {
+        .Clean => "clean",
+        .Dirty => "not clean",
+        .External => "on another device",
+    }
+    let out = std.bytes.Bytes.new()
+    line(mut out, "version", "${sb.version}")
+    line(mut out, "uuid", show_uuid(sb.uuid))
+    line(mut out, "label", if sb.label.is_empty() { "-" } else { printable(sb.label) })
+    line(mut out, "size", "${sb.blocks * sb.block_size} bytes, ${sb.blocks} blocks")
+    line(mut out, "free", "${sb.free_blocks} blocks")
+    line(mut out, "inodes", "${sb.inodes}, ${sb.free_inodes} free")
+    line(mut out, "block", "${sb.block_size} bytes")
+    line(mut out, "sector", "${sb.sector_size} bytes")
+    line(mut out, "inode", "${sb.inode_size} bytes")
+    line(mut out, "directory", "${sb.dir_block_size} bytes a block")
+    line(mut out, "groups", "${sb.group_count} of ${sb.group_blocks} blocks")
+    line(mut out, "realtime", "${sb.realtime_blocks} blocks")
+    line(mut out, "log", log)
+    line(mut out, "features", std.text.join(sb.features(), " "))
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn list(fs: libxfs.Filesystem, at: str, long: bool) needs { std.sys.Fs, std.sys.Stdio } fails { libxfs.Error, std.sys.IoError } {
+    // Like ls: a link to a directory stands for the directory, unless its own details are wanted.
+    let inode = fs.resolve(at, if long { .Keep } else { .Follow })?
+    if inode.kind != .Directory {
+        std.sys.Stdio.write_out(entry_line(fs, inode, at, long)?)?
+        return
+    }
+    let directory = fs.open_directory(inode)?
+    while fs.next_entry(mut directory)? is .Some(entry) {
+        if long {
+            std.sys.Stdio.write_out(entry_line(fs, fs.inode(entry.inode)?, entry.name, long)?)?
+        } else {
+            std.sys.Stdio.write_out("${printable(entry.name)}\n")?
+        }
+    }
+}
+
+priv fn entry_line(fs: libxfs.Filesystem, inode: libxfs.Inode, name: [u8], long: bool) -> str needs { std.sys.Fs } fails { libxfs.Error, std.sys.IoError } {
+    if !long { return "${printable(name)}\n" }
+    let size = if inode.device is .Some(d) { "${d.major},${d.minor}" } else { "${inode.size}" }
+    let target = if inode.kind == .Symlink { " -> ${printable(fs.read_link(inode)?)}" } else { "" }
+    "${show_mode(inode)} ${inode.links} ${inode.uid} ${inode.gid} $size ${show_time(inode.modified)} ${printable(name)}$target\n"
+}
+
+priv fn print_stat(fs: libxfs.Filesystem, at: str) needs { std.sys.Fs, std.sys.Stdio } fails { libxfs.Error, std.sys.IoError } {
+    let inode = fs.resolve(at, .Keep)?
+    let out = std.bytes.Bytes.new()
+    line(mut out, "inode", "${inode.number}, generation ${inode.generation}")
+    line(mut out, "kind", "${inode.kind}")
+    line(mut out, "mode", show_mode(inode))
+    line(mut out, "owner", "${inode.uid}:${inode.gid}, project ${inode.project}")
+    line(mut out, "links", "${inode.links}")
+    line(mut out, "size", "${inode.size} bytes, ${inode.blocks} blocks")
+    if inode.device is .Some(d) { line(mut out, "device", "${d.major},${d.minor}") }
+    if inode.is_realtime { line(mut out, "section", "realtime") }
+    line(mut out, "accessed", show_time(inode.accessed))
+    line(mut out, "modified", show_time(inode.modified))
+    line(mut out, "changed", show_time(inode.changed))
+    if inode.created is .Some(t) { line(mut out, "created", show_time(t)) }
+    if inode.kind == .Symlink { line(mut out, "target", printable(fs.read_link(inode)?)) }
+    for a in fs.attributes(inode)? {
+        let space = match a.space {
+            .User => "user",
+            .Trusted => "trusted",
+            .Security => "security",
+        }
+        line(mut out, "attribute", "$space.${printable(a.name)}, ${a.len} bytes")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn copy_out(fs: libxfs.Filesystem, at: str) needs { std.sys.Fs, std.sys.Stdio } fails { libxfs.Error, std.sys.IoError } {
+    let file = fs.open_file(fs.resolve(at, .Follow)?)?
+    let chunk = std.bytes.Bytes.new()
+    let done: u64 = 0
+    while fs.read_at(mut file, done, CHUNK, mut chunk)? > 0 {
+        std.sys.Stdio.write_out(chunk)?
+        done += chunk.len()
+        chunk.clear()
+    }
+}
+
+// ── Text ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn line(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    for _ in name.len()..11 { out.push_byte(0x20) }
+    out.push_str(value)
+    out.push_byte(0x0A)
+}
+
+/// `d` as text on one line. Names come from the image and may hold anything, so bytes that are not
+/// UTF-8 or would steer a terminal show as `\xNN`.
+priv fn printable(d: [u8]) -> str {
+    let is_text = try { std.bytes.validate_utf8(d)?; true } catch { std.Malformed { .. } => false }
+    let out = std.bytes.Bytes.new()
+    for b in d {
+        if b == 0x5C {
+            out.push_str("\\\\")
+        } else if b < 0x20 || b == 0x7F || (b >= 0x80 && !is_text) {
+            out.push_str("\\x")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? "?"
+}
+
+priv fn show_uuid(id: [u8; 16]) -> str {
+    let hex = std.enc.hex_str(id)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// The type and permissions in the style of `ls -l`.
+priv fn show_mode(inode: libxfs.Inode) -> str {
+    let kind = match inode.kind {
+        .Regular => "-",
+        .Directory => "d",
+        .Symlink => "l",
+        .CharDevice => "c",
+        .BlockDevice => "b",
+        .Fifo => "p",
+        .Socket => "s",
+    }
+    let m = inode.mode
+    let owner = show_class(m >> 6, (m & 0o4000) != 0, "s", "S")
+    let group = show_class(m >> 3, (m & 0o2000) != 0, "s", "S")
+    let others = show_class(m, (m & 0o1000) != 0, "t", "T")
+    "$kind$owner$group$others"
+}
+
+/// Three permission letters. A special bit takes the place of the last one, in lower case if that
+/// permission is there too.
+priv fn show_class(bits: u16, is_special: bool, with_execute: str, alone: str) -> str {
+    let read = if (bits & 4) != 0 { "r" } else { "-" }
+    let write = if (bits & 2) != 0 { "w" } else { "-" }
+    let may_execute = (bits & 1) != 0
+    let execute = if is_special { if may_execute { with_execute } else { alone } } else if may_execute { "x" } else { "-" }
+    "$read$write$execute"
+}
+
+/// RFC 3339 in UTC. XFS goes on to 2486, for longer than Blood's own clock, and an old inode may
+/// hold any number of nanoseconds; those show as plain numbers.
+priv fn show_time(t: libxfs.Timestamp) -> str {
+    if t.seconds > 9_000_000_000 || t.nanos >= 1_000_000_000 { return "@${t.seconds}.${t.nanos}" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.seconds * 1_000_000_000 + t.nanos.to_i64() })
+}

@@ -1,0 +1,94 @@
+/// Whether the log is empty. The log holds metadata changes before they are made in place, and this
+/// package does not replay it.
+namespace libxfs
+
+/// What the log says about the metadata outside it.
+@derive(std.Eq, std.Show, Copy)
+pub enum LogState {
+    /// The last thing written was the note of a clean unmount, or nothing ever was: all is in place.
+    Clean,
+    /// The filesystem is mounted, was not unmounted cleanly, or has a log that makes no sense.
+    Dirty,
+    /// The log is on another device, so its state is unknown.
+    External,
+}
+
+/// The log counts in units of this many bytes, whatever the block and sector size.
+priv const LOG_UNIT: u64 = 512
+priv const RECORD_MAGIC: u32 = 0xFEED_BABE
+/// Bytes of a record that one header unit can describe.
+priv const UNITS_PER_HEADER_BYTES: u64 = 32_768
+priv const MAX_RECORD_BYTES: u64 = 262_144
+/// The most units that the note of an unmount takes up, headers and padding included.
+priv const MAX_NOTE_UNITS: u64 = 520
+priv const IS_UNMOUNT: u8 = 0x20
+
+/// The log is a ring. Every unit starts with the number of the lap it was written in, except that
+/// a record's first unit starts with a magic number and then the lap.
+@derive(Copy)
+priv struct Log {
+    at: u64,
+    units: u64,
+}
+
+priv fn read_log_state(device: Device, sb: Superblock) -> LogState needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if sb.log_start == 0 { return .External }
+    let log = Log { at: block_position(sb, sb.log_start), units: (sb.log_blocks << sb.block_log) / LOG_UNIT }
+    let .Some(head) = find_head(device, log)? else { return .Clean }
+    if is_unmounted_at(device, log, sb.has_log_v2, head)? { .Clean } else { .Dirty }
+}
+
+/// The unit the next record would go to, or `.None` when nothing was ever written.
+priv fn find_head(device: Device, log: Log) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let first = read_lap(device, log, 0)?
+    if first == 0 { return .None }
+    // Units before the head are from the latest lap, like the first; those after it are from the
+    // lap before, or still zero. If all are from one lap, the head is about to go round.
+    let low: u64 = 0
+    let high = log.units
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if read_lap(device, log, middle)? == first { low = middle } else { high = middle }
+    }
+    .Some(high % log.units)
+}
+
+priv fn read_lap(device: Device, log: Log, unit: u64) -> u32 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let d = std.bytes.Bytes.new()
+    read_units(device, log, unit, 1, mut d)?
+    let word = std.bytes.load_u32_be(d, 0)
+    if word == RECORD_MAGIC { std.bytes.load_u32_be(d, 4) } else { word }
+}
+
+/// Whether the record that ends at `head` notes an unmount.
+priv fn is_unmounted_at(device: Device, log: Log, has_log_v2: bool, head: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let span = std.num.min(MAX_NOTE_UNITS, log.units)
+    let d = std.bytes.Bytes.new()
+    read_units(device, log, (head + log.units - span) % log.units, span, mut d)?
+    let header = span
+    while true {
+        if header == 0 { return false }
+        header -= 1
+        if std.bytes.load_u32_be(d, header * LOG_UNIT) == RECORD_MAGIC { break }
+    }
+    let at = header * LOG_UNIT
+    let version = std.bytes.load_u32_be(d, at + 8)
+    let len = std.bytes.load_u32_be(d, at + 12).to_u64()
+    let operations = std.bytes.load_u32_be(d, at + 40)
+    let size = std.bytes.load_u32_be(d, at + 320).to_u64()
+    if len == 0 || len > MAX_RECORD_BYTES || size > MAX_RECORD_BYTES || operations != 1 { return false }
+    let has_more_headers = has_log_v2 && (version & 2) != 0 && size > UNITS_PER_HEADER_BYTES
+    let headers: u64 = if has_more_headers { (size + UNITS_PER_HEADER_BYTES - 1) / UNITS_PER_HEADER_BYTES } else { 1 }
+    let body = header + headers
+    // The record has to reach exactly to the head.
+    if body + (len + LOG_UNIT - 1) / LOG_UNIT != span { return false }
+    // Its only operation starts with an id, a length and a client, one byte, and then its flags.
+    (d.byte(body * LOG_UNIT + 9) & IS_UNMOUNT) != 0
+}
+
+/// Appends `count` units, going round at the end of the ring.
+priv fn read_units(device: Device, log: Log, unit: u64, count: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let part = std.num.min(count, log.units - unit)
+    device_read(device, log.at + unit * LOG_UNIT, part * LOG_UNIT, mut into)?
+    if part < count { device_read(device, log.at, (count - part) * LOG_UNIT, mut into)? }
+}

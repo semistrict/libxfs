@@ -1,0 +1,199 @@
+/// Extended attributes: named values attached to any file.
+///
+/// Few and small ones lie in the inode ("short form"). Otherwise they fill hash-sorted leaf blocks,
+/// with a hash tree above them once there are several, and long values get blocks of their own.
+namespace libxfs
+
+/// The namespace of an attribute, which Linux writes in front of its name.
+@derive(std.Eq, std.Show, Copy)
+pub enum AttributeSpace { User, Trusted, Security }
+
+pub struct Attribute {
+    pub space: AttributeSpace,
+    /// The name without its namespace: 1 to 255 bytes.
+    pub name: Vec<u8>,
+    /// Length of the value in bytes, at most 64 KiB.
+    pub len: u64,
+    priv value: AttributeValue,
+}
+
+priv enum AttributeValue {
+    Here { bytes: Vec<u8> },
+    /// In blocks of its own, from this block of the attribute fork.
+    Remote { block: u64 },
+}
+
+priv const MAX_VALUE: u64 = 65_536
+/// The header in front of each version 5 block of a value or symbolic link target.
+priv const REMOTE_HEADER: u64 = 56
+
+priv const IS_LOCAL: u8 = 0x01
+priv const IS_TRUSTED: u8 = 0x02
+priv const IS_SECURITY: u8 = 0x04
+priv const IS_PARENT: u8 = 0x08
+priv const IS_INCOMPLETE: u8 = 0x80
+
+/// Every extended attribute of `inode`, without the filesystem's own bookkeeping.
+pub fn Filesystem.attributes(fs: Filesystem, inode: Inode) -> Vec<Attribute> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let out: Vec<Attribute> = []
+    let .Some(fork) = inode.attributes else { return out }
+    if fork.format == .Local {
+        parse_short_attributes(fork, mut out)?
+        return out
+    }
+    let (map, tree) = open_attributes(fs, inode.number, fork)?
+    if map_block(fs, mut map, 0)?.place is .Hole { return out }
+    let .Some(leaf) = find_leaf(fs, mut map, tree, 0)? else { return out }
+    // Hash 0 leads to the first leaf, which has nothing before it.
+    if std.bytes.load_u32_be(leaf.bytes, 4) != 0 { fail bad_hash_tree(leaf.at) }
+    let first = leaf.address
+    while true {
+        let entries = attribute_entries(fs.sb, leaf)?
+        for i in 0..entries.len / 8 {
+            if parse_leaf_attribute(leaf, entries, i)? is .Some(a) { out.push(a) }
+        }
+        let .Some(next) = next_leaf(fs, mut map, tree, leaf, first)? else { break }
+        leaf = move next
+    }
+    out
+}
+
+/// The value of attribute `name` in `space`.
+pub fn Filesystem.attribute(fs: Filesystem, inode: Inode, space: AttributeSpace, name: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(fork) = inode.attributes else { fail .NotFound }
+    if fork.format == .Local {
+        let all: Vec<Attribute> = []
+        parse_short_attributes(fork, mut all)?
+        for a in all {
+            if a.space == space && std.bytes.eq(a.name, name) { return fs.value(inode, a)? }
+        }
+        fail .NotFound
+    }
+    let (map, tree) = open_attributes(fs, inode.number, fork)?
+    if map_block(fs, mut map, 0)?.place is .Hole { fail .NotFound }
+    let hash = name_hash(name)
+    let .Some(leaf) = find_leaf(fs, mut map, tree, hash)? else { fail .NotFound }
+    let first = leaf.address
+    while true {
+        let entries = attribute_entries(fs.sb, leaf)?
+        let count = entries.len / 8
+        for i in first_hash_from(entries, count, hash)..count {
+            if std.bytes.load_u32_be(entries, i * 8) != hash { fail .NotFound }
+            let .Some(a) = parse_leaf_attribute(leaf, entries, i)? else { continue }
+            if a.space == space && std.bytes.eq(a.name, name) { return read_value(fs, mut map, a)? }
+        }
+        let .Some(next) = next_leaf(fs, mut map, tree, leaf, first)? else { break }
+        leaf = move next
+    }
+    fail .NotFound
+}
+
+/// The value of `attribute`, one of those [[libxfs.Filesystem.attributes]] gave for `inode`.
+pub fn Filesystem.value(fs: Filesystem, inode: Inode, attribute: Attribute) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if attribute.value is .Here { bytes } { return bytes.clone() }
+    let .Some(fork) = inode.attributes else { fail .NotFound }
+    let map = open_map(fs.sb, inode.number, fork)?
+    read_value(fs, mut map, attribute)?
+}
+
+priv fn open_attributes(fs: Filesystem, owner: u64, fork: StoredFork) -> (ExtentMap, HashTree) fails { Error } {
+    (open_map(fs.sb, owner, fork)?, HashTree { leaves: .Attribute, root: 0, span: 1 })
+}
+
+priv fn read_value(fs: Filesystem, mut map: ExtentMap, attribute: Attribute) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let first = match attribute.value {
+        .Here { bytes } => return bytes.clone(),
+        .Remote { block } => block,
+    }
+    let out: Vec<u8> = []
+    let header: u64 = if is_v5(fs.sb) { REMOTE_HEADER } else { 0 }
+    let block = first
+    while out.len() < attribute.len {
+        let pieces = map_pieces(fs, mut map, block, 1)?
+        let d = read_block(fs, pieces, REMOTE_SEAL, map.owner)?
+        let part = std.num.min(attribute.len - out.len(), fs.sb.block_size - header)
+        if header != 0 { check_remote_header(d, 0x5841_524D, out.len(), part, pieces[0].at)? } // "XARM"
+        out.push_bytes(d.view_of()[header..header + part])
+        block += 1
+    }
+    out
+}
+
+/// Checks the header of a block holding `len` bytes from byte `from` of a value or link target.
+priv fn check_remote_header(d: [u8], magic: u32, from: u64, len: u64, at: u64) fails { Error } {
+    if std.bytes.load_u32_be(d, 0) != magic || std.bytes.load_u32_be(d, 4).to_u64() != from || std.bytes.load_u32_be(d, 8).to_u64() != len {
+        fail .Corrupt { what: "remote value header", at }
+    }
+}
+
+priv fn parse_short_attributes(fork: StoredFork, mut out: Vec<Attribute>) fails { Error } {
+    let whole = fork.bytes.view_of()
+    if whole.len < 4 { fail bad_attributes(fork.at) }
+    let size = std.bytes.load_u16_be(whole, 0).to_u64()
+    if size < 4 || size > whole.len { fail bad_attributes(fork.at) }
+    let d = whole[0..size]
+    let i: u64 = 4
+    for _ in 0..d[2] {
+        if d.len - i < 3 { fail bad_attributes(fork.at) }
+        let name_len = d[i].to_u64()
+        let len = d[i + 1].to_u64()
+        let flags = d[i + 2]
+        let name_at = i + 3
+        if name_len == 0 || name_len + len > d.len - name_at { fail bad_attributes(fork.at) }
+        i = name_at + name_len + len
+        if is_internal(flags) { continue }
+        out.push(Attribute {
+            space: attribute_space(flags, fork.at)?,
+            name: d[name_at..name_at + name_len].to_vec(),
+            len,
+            value: .Here { bytes: d[name_at + name_len..i].to_vec() },
+        })
+    }
+}
+
+/// The hash-sorted 8-byte entries of a leaf.
+priv fn attribute_entries(sb: Superblock, leaf: HashBlock) -> [u8] from { leaf } fails { Error } {
+    let d = leaf.bytes.view_of()
+    let count = std.bytes.load_u16_be(d, if is_v5(sb) { 56 } else { 12 }).to_u64()
+    let entries = d[(if is_v5(sb) { 80 } else { 32 })..d.len]
+    if count > entries.len / 8 { fail bad_attributes(leaf.at) }
+    entries[0..count * 8]
+}
+
+/// Decodes the attribute behind entry `i`, or `.None` when it is not for users to see.
+priv fn parse_leaf_attribute(leaf: HashBlock, entries: [u8], i: u64) -> Option<Attribute> fails { Error } {
+    let d = leaf.bytes.view_of()
+    let at = std.bytes.load_u16_be(entries, i * 8 + 4).to_u64()
+    let flags = entries[i * 8 + 6]
+    let fixed: u64 = if (flags & IS_LOCAL) != 0 { 3 } else { 9 }
+    if at > d.len || d.len - at < fixed { fail bad_attributes(leaf.at) }
+    if is_internal(flags) { return .None }
+    let name_len = d[at + fixed - 1].to_u64()
+    let name_at = at + fixed
+    if name_len == 0 || name_len > d.len - name_at { fail bad_attributes(leaf.at) }
+    let space = attribute_space(flags, leaf.at)?
+    let name = d[name_at..name_at + name_len].to_vec()
+    if (flags & IS_LOCAL) == 0 {
+        let len = std.bytes.load_u32_be(d, at + 4).to_u64()
+        if len > MAX_VALUE { fail bad_attributes(leaf.at) }
+        return .Some(Attribute { space, name, len, value: .Remote { block: std.bytes.load_u32_be(d, at).to_u64() } })
+    }
+    let len = std.bytes.load_u16_be(d, at).to_u64()
+    let value_at = name_at + name_len
+    if len > d.len - value_at { fail bad_attributes(leaf.at) }
+    .Some(Attribute { space, name, len, value: .Here { bytes: d[value_at..value_at + len].to_vec() } })
+}
+
+/// Parent pointers, which record a file's own names, and attributes whose writing was cut short.
+priv fn is_internal(flags: u8) -> bool { (flags & (IS_PARENT | IS_INCOMPLETE)) != 0 }
+
+priv fn attribute_space(flags: u8, at: u64) -> AttributeSpace fails { Error } {
+    match flags & (IS_TRUSTED | IS_SECURITY) {
+        0 => .User,
+        2 => .Trusted,
+        4 => .Security,
+        _ => fail bad_attributes(at),
+    }
+}
+
+priv fn bad_attributes(at: u64) -> Error { .Corrupt { what: "extended attributes", at } }

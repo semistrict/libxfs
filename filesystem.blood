@@ -1,0 +1,49 @@
+/// An open filesystem.
+namespace libxfs
+
+/// A filesystem ready for reading. `linear`: end it with [[libxfs.Filesystem.close]].
+///
+/// It keeps nothing but the superblock, so reads always see the device as it is. That also makes it
+/// usable on a filesystem that something else has mounted, within the limits of the log: changes
+/// reach their place some time after they are made, except while the filesystem is frozen.
+pub linear struct Filesystem {
+    priv device: Device,
+    priv sb: Superblock,
+    priv log: LogState,
+}
+
+/// How to open a filesystem.
+@derive(Copy)
+pub struct Options {
+    /// Opens the filesystem even if its log is not known to be clean. Right for one that is mounted
+    /// but frozen (`fsfreeze`), whose metadata is all in place though its log does not say so. After
+    /// a crash, files can be missing, outdated or unreadable.
+    pub any_log: bool = false,
+}
+
+/// Opens the filesystem on `device`, which is closed again if that fails.
+pub fn Filesystem.open(move device: Device, options: Options) -> Filesystem needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    errdefer close_quietly(move device)
+    let sb = read_superblock(device)?
+    // Everything on the data section is reachable, or the superblock is not telling the truth.
+    let last = std.bytes.Bytes.new()
+    device_read(device, (sb.blocks << sb.block_log) - 512, 512, mut last)?
+    let log = read_log_state(device, sb)?
+    if log != .Clean && !options.any_log { fail .LogNotClean { state: log } }
+    Filesystem { device: move device, sb, log }
+}
+
+priv fn close_quietly(move device: Device) needs { std.sys.Fs } {
+    try { Device.close(move device)? } catch { std.sys.IoError { .. } => return }
+}
+
+pub fn Filesystem.close(move fs: Filesystem) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Filesystem { device, .. } = move fs
+    Device.close(move device)?
+}
+
+/// The filesystem's size, shape and features.
+pub fn Filesystem.superblock(fs: Filesystem) -> view Superblock { fs.sb }
+
+/// What the log said when the filesystem was opened.
+pub fn Filesystem.log_state(fs: Filesystem) -> LogState { fs.log }

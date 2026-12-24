@@ -1,0 +1,71 @@
+/// Contents of regular files.
+namespace libxfs
+
+/// A regular file opened for reading, as its inode described it at that moment.
+pub struct File {
+    pub size: u64,
+    priv map: ExtentMap,
+}
+
+/// `len` bytes of a file from byte `at` that share one source.
+@derive(std.Eq, std.Show, Copy)
+pub struct Segment {
+    pub at: u64,
+    pub len: u64,
+    pub source: Source,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Source {
+    /// The bytes are on the device, from this byte of the filesystem on.
+    Device { at: u64 },
+    /// Space is reserved from this byte on, but nothing was written: the file holds zeros there,
+    /// and the device may hold anything.
+    Unwritten { at: u64 },
+    /// Nothing is stored; the file holds zeros.
+    Hole,
+}
+
+/// Opens regular file `inode` for reading.
+pub fn Filesystem.open_file(fs: Filesystem, inode: Inode) -> File fails { Error } {
+    if inode.kind != .Regular { fail .NotRegular }
+    if inode.is_realtime { fail .Unsupported { feature: "realtime file contents" } }
+    File { size: inode.size, map: open_map(fs.sb, inode.number, inode.data)? }
+}
+
+/// Where the bytes from `at` on come from, up to the next change of source or the end of the file;
+/// `.None` at or past the end. For callers that map device memory themselves instead of copying.
+/// Two segments in a row may have the same kind of source.
+pub fn Filesystem.segment(fs: Filesystem, mut file: File, at: u64) -> Option<Segment> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if at >= file.size { return .None }
+    let within = at & (fs.sb.block_size - 1)
+    let run = map_block(fs, mut file.map, at >> fs.sb.block_log)?
+    let rest = file.size - at
+    // A run that reaches the block the file ends in covers the rest. Its length in bytes might not
+    // fit a number: the last hole goes on to the highest block there can be.
+    let len = if run.count > (within + rest) >> fs.sb.block_log { rest } else { (run.count << fs.sb.block_log) - within }
+    let source: Source = match run.place {
+        .Written { start } => .Device { at: block_position(fs.sb, start) + within },
+        .Unwritten { start } => .Unwritten { at: block_position(fs.sb, start) + within },
+        .Hole => .Hole,
+    }
+    .Some(Segment { at, len, source })
+}
+
+/// Appends up to `len` bytes of the file from byte `at`: how many, fewer than `len` only at the end
+/// of the file. A failure leaves `into` as it was.
+pub fn Filesystem.read_at(fs: Filesystem, mut file: File, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let before = into.len()
+    errdefer into.truncate(before)
+    let done: u64 = 0
+    while done < len {
+        let .Some(segment) = fs.segment(mut file, at + done)? else { break }
+        let part = std.num.min(segment.len, len - done)
+        match segment.source {
+            .Device { at: from } => device_read(fs.device, from, part, mut into)?,
+            .Unwritten { .. } | .Hole => into.resize(into.len() + part, 0),
+        }
+        done += part
+    }
+    done
+}

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains
+          key: blood-${{ runner.os }}-${{ hashFiles('workspace.blood') }}
+      - run: ./blood check
+      - run: ./blood lint
+      - run: ./blood test --slowest 10
+
+  live:
+    name: Compare with a running kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains
+          key: blood-${{ runner.os }}-${{ hashFiles('workspace.blood') }}
+      - run: ./blood build xfsread.main -o xfsread
+      - run: sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs
+      - run: sudo tests/live.py ./xfsread

@@ -1,0 +1,330 @@
+/// Directories: finding a name, and listing them all.
+///
+/// Small directories lie in the inode ("short form"). Larger ones are made of data blocks holding
+/// the entries, and an index from name hash to entry: at the end of the data block while there is
+/// only one, and later in a hash tree at a fixed high offset.
+namespace libxfs
+
+/// A directory opened for looking up and listing names, as its inode described it at that moment.
+pub struct Directory {
+    priv form: DirectoryForm,
+    /// In short form, every entry and the parent's inode number.
+    priv short: Vec<DirectoryEntry>,
+    priv parent: u64,
+    /// In the other forms, where the blocks are; in short form it maps nothing.
+    priv map: ExtentMap,
+    /// The listing's place: names found but not handed out yet, last first, and the next file block
+    /// to look at.
+    priv pending: Vec<DirectoryEntry>,
+    priv next_block: u64,
+    /// Data blocks the listing may still read. The inode says how many there are; a damaged extent
+    /// map could claim far more.
+    priv blocks_left: u64,
+}
+
+pub struct DirectoryEntry {
+    /// 1 to 255 bytes, in no particular encoding, without `/` or NUL.
+    pub name: Vec<u8>,
+    pub inode: u64,
+    /// Not every version 4 filesystem records it; the inode always has it.
+    pub kind: Option<FileKind>,
+}
+
+@derive(std.Eq, Copy)
+priv enum DirectoryForm {
+    /// Entries in the inode.
+    Short,
+    /// One data block with its index inside.
+    Block,
+    /// Data blocks and a hash tree.
+    Tree,
+}
+
+/// Where the hash index starts, in bytes.
+priv const DIR_INDEX_START: u64 = 0x8_0000_0000
+priv const FREE_TAG: u16 = 0xFFFF
+
+/// Opens directory `inode`.
+pub fn Filesystem.open_directory(fs: Filesystem, inode: Inode) -> Directory needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if inode.kind != .Directory { fail .NotDirectory }
+    let at = inode.data.at
+    let blocks_left = std.num.min(inode.blocks, fs.sb.blocks)
+    if inode.data.format == .Local {
+        if inode.size > inode.data.bytes.len() { fail bad_directory(at) }
+        let (short, parent) = parse_short_form(fs.sb, inode.data.bytes.view_of()[0..inode.size], at)?
+        let pending = short.clone()
+        pending.reverse()
+        return Directory { form: .Short, short, parent, map: empty_map(inode.number, at), pending, next_block: 0, blocks_left }
+    }
+    let map = open_map(fs.sb, inode.number, inode.data)?
+    let index = map_block(fs, mut map, DIR_INDEX_START >> fs.sb.block_log)?
+    let form: DirectoryForm = if index.place is .Hole { .Block } else { .Tree }
+    Directory { form, short: [], parent: 0, map, pending: [], next_block: 0, blocks_left }
+}
+
+/// The inode number of the entry called `name`. `.` and `..` work like any other name.
+pub fn Filesystem.find(fs: Filesystem, mut directory: Directory, name: [u8]) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    match directory.form {
+        .Short => {
+            if std.bytes.eq(name, ".") { return directory.map.owner }
+            if std.bytes.eq(name, "..") { return directory.parent }
+            for e in directory.short {
+                if is_same_name(fs.sb, e.name, name) { return e.inode }
+            }
+        }
+        .Block => {
+            let block = read_data_block(fs, mut directory.map, 0)?
+            let tail = parse_block_tail(block)?
+            let hash = file_name_hash(fs.sb, name)
+            let index = block.bytes.view_of()[tail.index..tail.index + tail.count * 8]
+            let i = first_hash_from(index, tail.count, hash)
+            while i < tail.count && std.bytes.load_u32_be(index, i * 8) == hash {
+                let address = std.bytes.load_u32_be(index, i * 8 + 4).to_u64() * 8
+                if address != 0 {
+                    let e = parse_entry(fs.sb, block, address, tail.index)?
+                    if is_same_name(fs.sb, e.name(block), name) { return e.inode }
+                }
+                i += 1
+            }
+        }
+        .Tree => return find_in_tree(fs, mut directory.map, name)?,
+    }
+    fail .NotFound
+}
+
+priv fn find_in_tree(fs: Filesystem, mut map: ExtentMap, name: [u8]) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let tree = HashTree {
+        leaves: .Directory,
+        root: DIR_INDEX_START >> fs.sb.block_log,
+        span: fs.sb.dir_block_size >> fs.sb.block_log,
+    }
+    let hash = file_name_hash(fs.sb, name)
+    let .Some(leaf) = find_leaf(fs, mut map, tree, hash)? else { fail .NotFound }
+    let first = leaf.address
+    // Names with equal hashes tend to share data blocks, so keep the last one read.
+    let loaded: Option<HashBlock> = .None
+    while true {
+        let d = leaf.bytes.view_of()
+        let count = std.bytes.load_u16_be(d, if is_v5(fs.sb) { 56 } else { 12 }).to_u64()
+        let entries = d[(if is_v5(fs.sb) { 64 } else { 16 })..d.len]
+        if count > entries.len / 8 { fail bad_hash_tree(leaf.at) }
+        let i = first_hash_from(entries, count, hash)
+        while i < count {
+            if std.bytes.load_u32_be(entries, i * 8) != hash { fail .NotFound }
+            let address = std.bytes.load_u32_be(entries, i * 8 + 4).to_u64() * 8
+            i += 1
+            if address == 0 { continue } // a deleted entry
+            if address >= DIR_INDEX_START { fail bad_hash_tree(leaf.at) }
+            let number = address & ~(fs.sb.dir_block_size - 1)
+            let file_block = number >> fs.sb.block_log
+            let is_loaded = if loaded is .Some(b) { b.address == file_block } else { false }
+            if !is_loaded { loaded = .Some(read_data_block(fs, mut map, file_block)?) }
+            let .Some(block) = loaded else { fail bad_hash_tree(leaf.at) }
+            let e = parse_entry(fs.sb, block, address - number, fs.sb.dir_block_size)?
+            if is_same_name(fs.sb, e.name(block), name) { return e.inode }
+        }
+        let .Some(next) = next_leaf(fs, mut map, tree, leaf, first)? else { break }
+        leaf = move next
+    }
+    fail .NotFound
+}
+
+/// The next entry of the listing, in the order they are stored, or `.None` after the last. `.` and
+/// `..` are left out.
+pub fn Filesystem.next_entry(fs: Filesystem, mut directory: Directory) -> Option<DirectoryEntry> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    while directory.pending.is_empty() {
+        match directory.form {
+            .Short => return .None,
+            .Block => {
+                if directory.next_block != 0 { return .None }
+                let block = read_data_block(fs, mut directory.map, 0)?
+                directory.pending = parse_entries(fs.sb, block, parse_block_tail(block)?.index)?
+                directory.next_block = 1
+            }
+            .Tree => {
+                let end = DIR_INDEX_START >> fs.sb.block_log
+                if directory.next_block >= end { return .None }
+                let run = map_block(fs, mut directory.map, directory.next_block)?
+                if run.place is .Hole {
+                    // Data blocks that became empty are given back.
+                    directory.next_block += std.num.min(run.count, end - directory.next_block)
+                    continue
+                }
+                let span = fs.sb.dir_block_size >> fs.sb.block_log
+                if directory.next_block % span != 0 || directory.blocks_left < span { fail bad_directory(directory.map.at) }
+                let block = read_data_block(fs, mut directory.map, directory.next_block)?
+                directory.pending = parse_entries(fs.sb, block, fs.sb.dir_block_size)?
+                directory.next_block += span
+                directory.blocks_left -= span
+            }
+        }
+        directory.pending.reverse()
+    }
+    .Some(directory.pending.pop() catch { NotFound => return .None })
+}
+
+/// Every entry of directory `inode`. For very large directories, [[libxfs.Filesystem.next_entry]]
+/// takes less memory.
+pub fn Filesystem.list(fs: Filesystem, inode: Inode) -> Vec<DirectoryEntry> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let directory = fs.open_directory(inode)?
+    let out: Vec<DirectoryEntry> = []
+    while fs.next_entry(mut directory)? is .Some(entry) { out.push(entry) }
+    out
+}
+
+/// Decodes a directory that lies in the inode, and its parent's number.
+priv fn parse_short_form(sb: Superblock, d: [u8], at: u64) -> (Vec<DirectoryEntry>, u64) fails { Error } {
+    if d.len < 6 { fail bad_directory(at) }
+    let count = d[0].to_u64()
+    // Inode numbers take 8 bytes everywhere as soon as one of them needs to.
+    let number_len: u64 = if d[1] != 0 { 8 } else { 4 }
+    if d.len < 2 + number_len { fail bad_directory(at) }
+    let parent = load_number(d, 2, number_len)
+    let kind_len: u64 = if sb.has_file_types { 1 } else { 0 }
+    let out: Vec<DirectoryEntry> = []
+    let i = 2 + number_len
+    for _ in 0..count {
+        if d.len - i < 3 { fail bad_directory(at) }
+        // One byte of length, then two that only matter to writers.
+        let name_len = d[i].to_u64()
+        let name_at = i + 3
+        if name_len == 0 || d.len - name_at < name_len + kind_len + number_len { fail bad_directory(at) }
+        let name = d[name_at..name_at + name_len]
+        if !is_valid_name(name) { fail bad_directory(at) }
+        let after = name_at + name_len
+        let kind: Option<FileKind> = if sb.has_file_types { kind_of_code(d[after]) } else { .None }
+        out.push(DirectoryEntry { name: name.to_vec(), inode: load_number(d, after + kind_len, number_len), kind })
+        i = after + kind_len + number_len
+    }
+    if i != d.len { fail bad_directory(at) }
+    (out, parent)
+}
+
+priv fn load_number(d: [u8], at: u64, len: u64) -> u64 {
+    if len == 8 { std.bytes.load_u64_be(d, at) } else { std.bytes.load_u32_be(d, at).to_u64() }
+}
+
+/// Reads and identifies the data block at file block `address`.
+priv fn read_data_block(fs: Filesystem, mut map: ExtentMap, address: u64) -> HashBlock needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let pieces = map_pieces(fs, mut map, address, fs.sb.dir_block_size >> fs.sb.block_log)?
+    let at = pieces[0].at
+    let bytes = read_block(fs, pieces, DIR_DATA_SEAL, map.owner)?
+    let magic = std.bytes.load_u32_be(bytes, 0)
+    // "XDB3" and "XDD3", or "XD2B" and "XD2D": with and without the index inside.
+    let is_data = if is_v5(fs.sb) { magic == 0x5844_4233 || magic == 0x5844_4433 } else { magic == 0x5844_3242 || magic == 0x5844_3244 }
+    if !is_data { fail bad_directory(at) }
+    HashBlock { address, at, bytes }
+}
+
+/// The index at the end of a directory's only data block.
+@derive(Copy)
+priv struct BlockTail {
+    /// Where the index starts, which is where the entries end.
+    index: u64,
+    count: u64,
+}
+
+priv fn parse_block_tail(block: HashBlock) -> BlockTail fails { Error } {
+    let d = block.bytes.view_of()
+    let magic = std.bytes.load_u32_be(d, 0)
+    if magic != 0x5844_4233 && magic != 0x5844_3242 { fail bad_directory(block.at) }
+    let count = std.bytes.load_u32_be(d, d.len - 8).to_u64()
+    // The header alone takes 64 bytes at most, so the index can never reach byte 64.
+    if count > (d.len - 8 - 64) / 8 { fail bad_directory(block.at) }
+    BlockTail { index: d.len - 8 - count * 8, count }
+}
+
+/// An entry's place in its data block.
+@derive(Copy)
+priv struct EntryView {
+    inode: u64,
+    name_at: u64,
+    name_len: u64,
+    kind: Option<FileKind>,
+    /// Where the next entry starts.
+    end: u64,
+}
+
+priv fn EntryView.name(e: EntryView, block: HashBlock) -> [u8] from { block } { block.bytes.view_of()[e.name_at..e.name_at + e.name_len] }
+
+/// Decodes the entry at byte `from`, which has to end by `limit`.
+priv fn parse_entry(sb: Superblock, block: HashBlock, from: u64, limit: u64) -> EntryView fails { Error } {
+    let d = block.bytes.view_of()
+    let header: u64 = if is_v5(sb) { 64 } else { 16 }
+    if from < header || from >= limit || limit - from < 16 || std.bytes.load_u16_be(d, from) == FREE_TAG { fail bad_directory(block.at) }
+    let name_len = d[from + 8].to_u64()
+    let name_at = from + 9
+    let kind_len: u64 = if sb.has_file_types { 1 } else { 0 }
+    // Number, length, name, kind and a 2-byte tag, rounded up to 8 bytes.
+    let len = (9 + name_len + kind_len + 2 + 7) & ~7u64
+    if name_len == 0 || len > limit - from { fail bad_directory(block.at) }
+    // The tag repeats the entry's own offset.
+    if std.bytes.load_u16_be(d, from + len - 2).to_u64() != from { fail bad_directory(block.at) }
+    if !is_valid_name(d[name_at..name_at + name_len]) { fail bad_directory(block.at) }
+    EntryView {
+        inode: std.bytes.load_u64_be(d, from),
+        name_at,
+        name_len,
+        kind: if sb.has_file_types { kind_of_code(d[name_at + name_len]) } else { .None },
+        end: from + len,
+    }
+}
+
+/// Every entry before byte `limit`, except `.` and `..`.
+priv fn parse_entries(sb: Superblock, block: HashBlock, limit: u64) -> Vec<DirectoryEntry> fails { Error } {
+    let d = block.bytes.view_of()
+    let out: Vec<DirectoryEntry> = []
+    let i: u64 = if is_v5(sb) { 64 } else { 16 }
+    while i < limit {
+        if limit - i < 8 { fail bad_directory(block.at) }
+        if std.bytes.load_u16_be(d, i) == FREE_TAG {
+            let len = std.bytes.load_u16_be(d, i + 2).to_u64()
+            if len < 8 || len % 8 != 0 || len > limit - i { fail bad_directory(block.at) }
+            i += len
+            continue
+        }
+        let e = parse_entry(sb, block, i, limit)?
+        let name = e.name(block)
+        if !std.bytes.eq(name, ".") && !std.bytes.eq(name, "..") {
+            out.push(DirectoryEntry { name: name.to_vec(), inode: e.inode, kind: e.kind })
+        }
+        i = e.end
+    }
+    out
+}
+
+priv fn kind_of_code(code: u8) -> Option<FileKind> {
+    match code {
+        1 => .Some(.Regular),
+        2 => .Some(.Directory),
+        // 8 marks an overlay's whiteout, which is a character device to everyone else.
+        3 | 8 => .Some(.CharDevice),
+        4 => .Some(.BlockDevice),
+        5 => .Some(.Fifo),
+        6 => .Some(.Socket),
+        7 => .Some(.Symlink),
+        _ => .None,
+    }
+}
+
+/// Whether a name could have been created: anything else would let a crafted image steer a caller
+/// that joins names into paths.
+priv fn is_valid_name(name: [u8]) -> bool {
+    for b in name {
+        if b == 0 || b == 0x2F { return false }
+    }
+    true
+}
+
+priv fn file_name_hash(sb: Superblock, name: [u8]) -> u32 { if sb.ignores_case { folded_name_hash(name) } else { name_hash(name) } }
+
+priv fn is_same_name(sb: Superblock, a: [u8], b: [u8]) -> bool {
+    if !sb.ignores_case { return std.bytes.eq(a, b) }
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if fold_case(a[i]) != fold_case(b[i]) { return false }
+    }
+    true
+}
+
+priv fn bad_directory(at: u64) -> Error { .Corrupt { what: "directory layout", at } }

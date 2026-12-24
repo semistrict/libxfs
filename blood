@@ -1,0 +1,39 @@
+#!/bin/sh
+# Runs the Blood compiler version this repository pins, installing it first if it is missing.
+#
+# The pin is the `toolchain:` line in workspace.blood or package.blood. Toolchains go where the
+# official installer puts them ($BLOOD_HOME or ~/.blood), so a normal Blood install is reused.
+set -eu
+
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+pinned_version() {
+  for manifest in "$repo/workspace.blood" "$repo/package.blood"; do
+    [ -f "$manifest" ] || continue
+    version=$(sed -n 's/^ *toolchain: *"\([0-9][0-9.]*\)".*/\1/p' "$manifest")
+    if [ -n "$version" ]; then
+      printf '%s\n' "$version"
+      return
+    fi
+  done
+  echo "blood: no toolchain pin in workspace.blood or package.blood" >&2
+  return 1
+}
+
+# Runs the installer from the pinned release's own tag. It checks the archive's SHA-256 before
+# unpacking, and `--no-default` leaves any default Blood version alone.
+install_toolchain() (
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  echo "blood: installing Blood $1 into $home" >&2
+  curl --proto '=https' -fsSL --retry 3 -o "$scratch/install.sh" \
+    "https://raw.githubusercontent.com/anomalyco/blood/v$1/tools/install/install.sh"
+  sh "$scratch/install.sh" --version "$1" --root "$home" --no-default >/dev/null
+)
+
+version=$(pinned_version)
+home=${BLOOD_HOME:-$HOME/.blood}
+compiler=$home/toolchains/v$version/blood
+
+[ -x "$compiler" ] || install_toolchain "$version"
+exec "$compiler" "$@"

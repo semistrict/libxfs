@@ -1,0 +1,63 @@
+/// Reading metadata: whole blocks are copied out once, then checked against their own headers.
+namespace libxfs
+
+/// One contiguous part of a metadata block on the device.
+@derive(Copy)
+priv struct Piece {
+    at: u64,
+    len: u64,
+}
+
+/// How often a block is read before a bad checksum counts as damage. Another party may be writing
+/// the device while we copy, and a copy torn that way is whole again moments later.
+priv const READ_ATTEMPTS: u32 = 3
+
+/// Reads `pieces` end to end. With `crc_at`, the little-endian CRC-32C stored there has to match.
+priv fn read_sealed(device: Device, pieces: [Piece], crc_at: Option<u64>) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let block = std.bytes.Bytes.new()
+    for _ in 0..READ_ATTEMPTS {
+        block.clear()
+        for piece in pieces { device_read(device, piece.at, piece.len, mut block)? }
+        let .Some(at) = crc_at else { break }
+        if checksum(block, at) == std.bytes.load_u32_le(block, at) { break }
+    } else {
+        fail .Corrupt { what: "checksum mismatch", at: pieces[0].at }
+    }
+    std.bytes.Bytes.into_vec(move block)
+}
+
+/// The CRC-32C of `block` with the four bytes at `crc_at` taken as zero.
+priv fn checksum(block: [u8], crc_at: u64) -> u32 {
+    let zeros = [0u8; 4]
+    let head = std.hash.crc32c_from(std.hash.crc32c(block[0..crc_at]), zeros)
+    std.hash.crc32c_from(head, block[crc_at + 4..block.len])
+}
+
+/// Where a kind of version 5 block keeps its checksum and says where it belongs and to whom.
+@derive(Copy)
+priv struct Seal {
+    crc: u64,
+    /// The block's own address in 512-byte units.
+    address: u64,
+    uuid: u64,
+    /// The inode the block belongs to.
+    owner: u64,
+}
+
+priv const EXTENT_TREE_SEAL: Seal = Seal { crc: 64, address: 24, uuid: 40, owner: 56 }
+priv const HASH_TREE_SEAL: Seal = Seal { crc: 12, address: 16, uuid: 32, owner: 48 }
+priv const DIR_DATA_SEAL: Seal = Seal { crc: 4, address: 8, uuid: 24, owner: 40 }
+/// Extended attribute values and symbolic link targets that have blocks of their own.
+priv const REMOTE_SEAL: Seal = Seal { crc: 12, address: 40, uuid: 16, owner: 32 }
+
+/// Reads one metadata block of inode `owner`. On version 5 its checksum has to match, and it has to
+/// be the block that belongs here: a stale or misplaced one can be perfectly intact.
+priv fn read_block(fs: Filesystem, pieces: [Piece], seal: Seal, owner: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !is_v5(fs.sb) { return read_sealed(fs.device, pieces, .None)? }
+    let block = read_sealed(fs.device, pieces, .Some(seal.crc))?
+    let at = pieces[0].at
+    if load_uuid(block, seal.uuid) != fs.sb.meta_uuid { fail .Corrupt { what: "block of another filesystem", at } }
+    if std.bytes.load_u64_be(block, seal.address) != at / 512 { fail .Corrupt { what: "misplaced block", at } }
+    if std.bytes.load_u64_be(block, seal.owner) != owner { fail .Corrupt { what: "block of another inode", at } }
+    block
+}

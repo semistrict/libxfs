@@ -1,5 +1,7 @@
+/// A reader for XFS filesystems. It only ever reads, so files are all it may touch.
 Package {
     name: "libxfs"
     version: "0.1.0"
-    toolchain: "0.0.22"
+    caps: [.Fs]
+    test_caps: [.Fs, .Env]
 }
