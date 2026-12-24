@@ -1,5 +1,5 @@
-/// The library and the command-line tool built on it.
+/// The library, the command-line tool built on it, and the damage both must survive.
 Workspace {
-    members: [".", "cli"]
+    members: [".", "cli", "fuzz"]
     toolchain: "0.0.22"
 }

@@ -7,3 +7,5 @@
 *.o
 *.obj
 /xfsread
+/fuzz/corpus/
+/fuzz/crashes/

@@ -62,10 +62,18 @@ A filesystem can be read while a kernel has it mounted, including through shared
 ```sh
 ./blood check
 ./blood lint
-./blood test
+./blood test --release
 sudo tests/live.py ./xfsread   # Linux: compares with the kernel on a filesystem in use
+fuzz/run.sh 60                 # looks for damage that breaks the reader, for 60 seconds
 ```
 
 `fixtures/` holds small images together with what Linux said was in them, or `mkfs.xfs` for the kinds Linux no longer mounts. `fixtures/make.sh` rebuilds them and needs Docker. `blood test` doesn't.
+
+`fuzz/` damages those images and reads them. Its tests do so at random. `fuzz/run.sh` lets libFuzzer steer by code coverage and needs a Clang that has it. An input is a list of changes to single numbers in the metadata, with checksums made right again, so nearly every attempt gets past the first checks. Inputs that trap the reader, or make it break a promise, end up in `fuzz/crashes/`. To see one again:
+
+```sh
+fuzz/build.sh fuzzer && zstd -d fixtures/v5.img.zst -o v5.img
+FUZZ_IMAGE=v5.img ./fuzzer fuzz/crashes/v5/crash-...
+```
 
 Blood is pre-alpha and changes without backward compatibility.

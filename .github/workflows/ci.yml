@@ -24,7 +24,7 @@ jobs:
           key: blood-${{ runner.os }}-${{ hashFiles('workspace.blood') }}
       - run: ./blood check
       - run: ./blood lint
-      - run: ./blood test --slowest 10
+      - run: ./blood test --release --slowest 10
 
   live:
     name: Compare with a running kernel
@@ -39,3 +39,27 @@ jobs:
       - run: ./blood build xfsread.main -o xfsread
       - run: sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs
       - run: sudo tests/live.py ./xfsread
+
+  fuzz:
+    name: Fuzz for a few minutes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains
+          key: blood-${{ runner.os }}-${{ hashFiles('workspace.blood') }}
+      # Each run goes on from what the last one learned.
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-${{ github.run_id }}
+          restore-keys: fuzz-
+      - run: fuzz/run.sh 180
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: crashes
+          path: fuzz/crashes
+          if-no-files-found: ignore

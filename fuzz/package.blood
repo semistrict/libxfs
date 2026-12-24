@@ -1,0 +1,8 @@
+/// Damages filesystems and reads them: at random in tests, guided by coverage in `run.sh`.
+Package {
+    name: "libxfs_fuzz"
+    deps: [Dep { name: "libxfs", caps: [.Fs] }]
+    ffi: Ffi { symbols: ["libxfs_fuzz_*"] }
+    caps: [.Fs, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio]
+}

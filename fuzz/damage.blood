@@ -1,0 +1,126 @@
+/// Damage to a filesystem, written as a short string of bytes that a fuzzer can vary.
+///
+/// Changing a whole image would waste nearly every attempt on free space, and on checksums. So each
+/// [[libxfs_fuzz.PATCH_LEN]] bytes change one number inside one [[libxfs_fuzz.Target]], and its
+/// checksum is made right again unless they ask otherwise.
+namespace libxfs_fuzz
+
+/// The length of a patch: 1 byte chooses the kind of target and 1 the target of that kind, 2 the
+/// place in it, 1 is flags, and 4 are the value. Numbers are big-endian, as they are on the device,
+/// so that a fuzzer can copy what it saw compared.
+pub const PATCH_LEN: u64 = 9
+
+/// The low bits of the flags are the logarithm of the size of the number to change.
+priv const SIZE_MASK: u8 = 3
+/// Add the value to the number that is there instead of replacing it.
+priv const ADD: u8 = 4
+/// Count the place through the whole target, not just its start, where the headers are.
+priv const ANYWHERE: u8 = 8
+/// Leave the checksum of the target as it was. Takes all four bits, because a target that fails its
+/// checksum is read no further.
+priv const STALE: u8 = 0xF0
+
+priv const START_LEN: u64 = 256
+
+/// More would make attempts slow without making them reach further.
+priv const MAX_PATCHES: u64 = 8
+
+/// The damage one input stands for.
+priv struct Damage {
+    pieces: Vec<Piece>,
+    /// The inodes that would notice, or `.None` if any might, because the superblock is damaged.
+    readers: Option<Vec<u64>>,
+}
+
+/// Bytes that stand in for those of the device from `at` on.
+priv struct Piece {
+    at: u64,
+    crc: u32,
+    is_stale: bool,
+    bytes: std.bytes.Bytes,
+}
+
+/// Applies the patches in `input` to the targets they are for. `path` is the file they are in.
+priv fn patch(path: str, targets: [Target], input: [u8]) -> Damage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    let kinds = kind_starts(targets)
+    let out: Vec<Piece> = []
+    let readers: Vec<u64> = []
+    let is_everywhere = false
+    for i in 0..std.num.min(input.len / PATCH_LEN, MAX_PATCHES) {
+        let p = input[i * PATCH_LEN..(i + 1) * PATCH_LEN]
+        // An image may have hundreds of one kind and only one of another. Choosing the kind first
+        // gives them all the same chance.
+        let kind = p[0].to_u64() % (kinds.len() - 1)
+        let target = targets[kinds[kind] + p[1].to_u64() % (kinds[kind + 1] - kinds[kind])]
+        if target.kind == SUPERBLOCK_MAGIC { is_everywhere = true }
+        if target.reader != 0 && !readers.contains(target.reader) { readers.push(target.reader) }
+        let which = out.find_index { (piece: Piece) -> bool => piece.at == target.at } ?? out.len()
+        if which == out.len() {
+            let bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, target.at, target.len.to_u64(), mut bytes)?
+            out.push(Piece { at: target.at, crc: target.crc, is_stale: false, bytes })
+        }
+        let flags = p[4]
+        if flags & STALE == STALE { out[which].is_stale = true }
+        change(mut out[which].bytes, std.bytes.load_u16_be(p, 2).to_u64(), flags, std.bytes.load_u32_be(p, 5))
+    }
+    for i in 0..out.len() {
+        if out[i].crc != 0 && !out[i].is_stale { seal(mut out[i].bytes, out[i].crc.to_u64()) }
+    }
+    Damage { pieces: out, readers: if is_everywhere { .None } else { .Some(readers) } }
+}
+
+/// Where each kind starts in `targets`, and at the end their number.
+priv fn kind_starts(targets: [Target]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..targets.len {
+        if i == 0 || targets[i].kind != targets[i - 1].kind { out.push(i) }
+    }
+    out.push(targets.len)
+    out
+}
+
+/// Changes the number of the size in `flags` around byte `place` of `bytes`.
+@overflow(wrap)
+priv fn change(mut bytes: std.bytes.Bytes, place: u64, flags: u8, value: u32) {
+    let size = 1u64 << (flags & SIZE_MASK).to_u64()
+    let span = if flags & ANYWHERE != 0 { bytes.len() } else { std.num.min(bytes.len(), START_LEN) }
+    let at = place % span / size * size
+    // Sign extension lets four bytes reach both ends of the 64-bit numbers.
+    let wide = value.to_i32().to_i64().to_u64()
+    let base: u64 = if flags & ADD != 0 { load_be(bytes, at, size) } else { 0 }
+    let left = base + wide
+    for i in 0..size {
+        bytes.set(at + size - 1 - i, left.to_u8())
+        left = left >> 8
+    }
+}
+
+priv fn load_be(bytes: [u8], at: u64, size: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..size { out = out << 8 | bytes[at + i].to_u64() }
+    out
+}
+
+/// Makes the checksum at `crc` match the rest.
+priv fn seal(mut bytes: std.bytes.Bytes, crc: u64) {
+    bytes.put_u32_le(crc, 0)
+    bytes.put_u32_le(crc, std.hash.crc32c(bytes))
+}
+
+/// Shows `pieces` to whoever reads those places, in any file.
+priv layer Damaged(pieces: Vec<Piece>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let before = into.len()
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        for p in pieces {
+            let from = std.num.max(p.at, at)
+            let to = std.num.min(p.at + p.bytes.len(), at + n)
+            if from < to { into.copy_from_slice(before + from - at, p.bytes, from - p.at, to - from) }
+        }
+        n
+    }
+    ..
+}
